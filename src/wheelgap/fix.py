@@ -15,25 +15,30 @@ are looked up. Like the rest of --fix, nothing here changes a status, the summar
 
 from __future__ import annotations
 
+import email.parser
 import posixpath
 import re
 import shlex
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+import urllib.error
+from collections.abc import Callable, Collection
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
-from . import gapwheels
+from . import cache, gapwheels, pypi
 from .build import RUST, BuildInfo, SystemPackages, system_packages
-from .check import ABI3_ON_FREETHREADED, Row, Status, marker_value, rejection
+from .check import ABI3_ON_FREETHREADED, Row, Status, marker_value, reachable, rejection
 from .cutoff import describe, is_duration, parse_cutoff
+from .deps import METADATA_MAX_BYTES, _os_family
+from .origin import known_pypi
 from .sources import Package, Source
-from .suggest import Suggestion
+from .suggest import DEADLINE, TIMEOUT, Suggestion
 from .targets import Target
 
 UPGRADE, GAP_WHEEL, NONE = "upgrade", "gap_wheel", "none"
@@ -45,8 +50,7 @@ NO_BINARY = "no_binary"  # --no-binary: pip uses no wheel for it, so neither an 
 # uv.lock only, instead of LOSES: what the newer releases drop is only another Python's wheel, and uv may lock a
 # release per Python (a fork), so `uv lock --upgrade-package NAME` may still fix it. wheelgap can't tell: try it.
 UV_MAY_FORK = "uv_may_fork"
-# --deps only (#821): a dependency of another package. --deps already took the newest release every requirement on it
-# allows, so a newer one with the wheel is outside one of them: the package it comes in through must change instead.
+# --deps (#821) and uv.lock (#840): a dependency of another package whose requirement leaves the upgrade out.
 HELD_BACK = "held_back"
 # The reasons that mean no fix is known; NOT_LOOKED_UP and UV_MAY_FORK don't, so the summary counts them apart.
 NO_FIX = (NO_NEWER, LOSES, NO_BINARY, HELD_BACK)
@@ -73,7 +77,7 @@ class Cell:
     # UPGRADE: when the release was uploaded after uv's exclude-newer for the package (#822), the cutoff and the time
     # it must be moved past (the upload of the release's last live file); uv can't pick the release before then.
     cutoff: tuple[datetime, datetime] | None = None
-    # HELD_BACK: the packages in the --deps tree whose requirement on it leaves `version` out, with that requirement
+    # HELD_BACK: the packages whose requirement on it leaves `version` out, with that requirement
     held: tuple[tuple[str, str], ...] = ()
     # NONE with a NO_FIX reason, --build-info: what to install to build it from source on the target's distro
     build: SystemPackages | None = None
@@ -109,10 +113,13 @@ def plan(
     suggestions: dict[int, Suggestion],
     fills: list[gapwheels.Fill],
     not_looked_up: dict[int, str],
+    parents: UvParents | None = None,
 ) -> list[Cell]:
     """One Cell per gap cell, in row and target order. `suggestions` and `not_looked_up` (why a package's releases
-    weren't looked up) are by id() of the package; `fills` are gapwheels.fillable's."""
+    weren't looked up) are by id() of the package; `fills` are gapwheels.fillable's. `parents` reads a uv.lock's
+    packages' requirements (#840); without one, only what the lock itself records is read."""
     filled = {(id(f.row), f.target): f for f in fills}
+    parents = parents if parents is not None else UvParents()
     cells = []
     for r in gaps:
         source = source_of[id(r.package)]
@@ -120,8 +127,14 @@ def plan(
         for t in gap_targets(r, targets):
             fill = filled.get((id(r), t))
             newer = None if found is None else found.found.get(t) or found.beyond.get(t, (None,))[0]
-            if newer is not None and (blockers := held_by(r, t, source, newer)):
-                # --deps: another package in the tree requires a range that leaves the upgrade out (#821).
+            blockers: tuple[tuple[str, str], ...] = ()
+            if newer is not None and found is not None:
+                if source.deps_imposed is not None:
+                    blockers = held_by(r, t, source, newer)
+                elif source.uv_packages is not None:
+                    blockers = parents.held_by(r, t, source, found.wheeled.get(t, ()))
+            if blockers:
+                # Another package in the tree requires a range that leaves the upgrade out (#821, #840).
                 if fill is not None:
                     cells.append(Cell(r, t, source, GAP_WHEEL, fill=fill))
                 else:
@@ -187,7 +200,7 @@ def with_build(cells: list[Cell], build_info: dict[int, BuildInfo]) -> list[Cell
 def held_by(row: Row, target: Target, source: Source, version: str) -> tuple[tuple[str, str], ...]:
     """--deps: the other packages in the resolved tree whose requirement on the row's package leaves `version` out,
     with that requirement (#821). Empty without --deps, and when none does: then what holds it back is a -c constraint,
-    the cutoff or the user's own range, which the upgrade line names."""
+    the cutoff or the user's own range, which the upgrade line names. For a uv.lock, see UvParents.held_by."""
     if source.deps_imposed is None:
         return ()
     index = next((i for i, p in enumerate(source.packages) if p is row.package), None)
@@ -199,6 +212,292 @@ def held_by(row: Row, target: Target, source: Source, version: str) -> tuple[tup
         except (InvalidSpecifier, InvalidVersion):
             continue
     return tuple(dict.fromkeys(out))
+
+
+# A parent's requirement as (canonical name, specifier, marker): from a wheel's METADATA, PyPI's JSON or the lock.
+_Req = tuple[str, str, str | None]
+_PYPI_FILES = "files.pythonhosted.org"
+
+
+def _pypi_file(url: object) -> bool:
+    """Whether a lock's file URL is plainly a file on PyPI's own file host (https, no port, user, query or fragment):
+    the only host a parent's metadata file is fetched from, so a private index's URL never gets a request."""
+    if not isinstance(url, str) or "\\" in url or any(c.isspace() or not c.isprintable() for c in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and parts.hostname == _PYPI_FILES
+        and parts.netloc == _PYPI_FILES
+        and port is None
+        and not parts.query
+        and not parts.fragment
+        and parts.path.endswith(".whl")
+    )
+
+
+def _lock_requires(listed: object) -> list[_Req] | None:
+    """A uv.lock [package.metadata] requires-dist (a source tree's: directory, path, URL), as uv read it when it
+    locked; None when it isn't there or isn't the shape uv writes."""
+    if not isinstance(listed, list):
+        return None
+    out: list[_Req] = []
+    for d in listed:
+        if not isinstance(d, dict) or not isinstance(d.get("name"), str):
+            return None
+        spec, marker = d.get("specifier", ""), d.get("marker")
+        if not isinstance(spec, str) or (marker is not None and not isinstance(marker, str)):
+            return None
+        out.append((canonicalize_name(d["name"]), spec, marker))
+    return out
+
+
+def _parsed(listed: list[str]) -> list[_Req]:
+    """Requires-Dist lines as _Req; InvalidRequirement for one that doesn't parse."""
+    out: list[_Req] = []
+    for line in listed:
+        req = Requirement(line)
+        out.append((canonicalize_name(req.name), str(req.specifier), str(req.marker) if req.marker else None))
+    return out
+
+
+def _filename(url: str) -> str:
+    return posixpath.basename(unquote(urlsplit(url).path))
+
+
+def _narrows_to(edge: dict, package: dict) -> bool:
+    """Whether a uv.lock edge names this [[package]] entry: its name, and its version and source where the edge gives
+    them (uv writes them when the name has more than one entry)."""
+    if _key(edge) is None or _key(edge) != _key(package):
+        return False
+    if "version" in edge and edge["version"] != package.get("version"):
+        return False
+    return "source" not in edge or edge["source"] == package.get("source")
+
+
+def _edges(package: dict, extras: frozenset[str]) -> list[dict]:
+    """A uv.lock package's dependency edges, and those of its optional dependencies for `extras`."""
+    deps = package.get("dependencies", [])
+    out = [d for d in deps if isinstance(d, dict)] if isinstance(deps, list) else []
+    optional = package.get("optional-dependencies", {})
+    for name, group in optional.items() if isinstance(optional, dict) else []:
+        if isinstance(name, str) and canonicalize_name(name) in extras and isinstance(group, list):
+            out += [d for d in group if isinstance(d, dict)]
+    return out
+
+
+def _fork_holds(package: dict, target: Target) -> bool:
+    """Whether uv locked this [[package]] entry for the target, by its resolution-markers (a fork per Python or
+    platform): only when one of them holds there, or it has none. Undecided counts as not, so no claim is made."""
+    markers = package.get("resolution-markers")
+    if markers is None:
+        return True
+    if not isinstance(markers, list) or not all(isinstance(m, str) for m in markers):
+        return False
+    return not markers or any(marker_value(m, target) is True for m in markers)
+
+
+@dataclass
+class UvParents:
+    """--fix on a uv.lock (#840): which locked packages hold a gap package back, by their requirement on it. A hold is
+    claimed only when wheelgap is sure of it, since it replaces the upgrade line: anything unsure leaves that line.
+
+    A parent's requirements come from the lock for a source tree ([package.metadata] requires-dist), and otherwise,
+    for a package from PyPI only, as deps.py reads them: the METADATA of the wheel the target installs (else a pure
+    one), else two other platforms' wheels that must agree, and PyPI's JSON only for a release with no wheel at all.
+    Metadata files are fetched only from files.pythonhosted.org; each fetch is tried once, within suggest.TIMEOUT, and
+    all of them within suggest.DEADLINE. `failed` collects the parents whose requirements a fetch couldn't read, by
+    name, for a note."""
+
+    private: Collection[str] | None = None  # origin.private_names; None: nothing is fetched
+    simple_index: str | None = None
+    read_cache: bool = True
+    write_cache: bool = True
+    failed: dict[str, str] = field(default_factory=dict)
+    _requires: dict[tuple[str, ...], list[_Req] | None] = field(default_factory=dict)
+    _installed: dict[tuple[int, Target], frozenset[int]] = field(default_factory=dict)
+    _end: float | None = None
+
+    def held_by(
+        self, row: Row, target: Target, source: Source, releases: tuple[str, ...]
+    ) -> tuple[tuple[str, str], ...]:
+        """The locked packages installed on `target` whose requirement on the row's package (under the markers and
+        extras they're installed with there) leaves out every one of `releases`, the newer releases with a wheel for
+        the target, with that requirement. Empty when none is certain to."""
+        pkg, packages = row.package, source.uv_packages or []
+        manifest = source.uv_manifest if isinstance(source.uv_manifest, dict) else {}
+        overrides = manifest.get("overrides", [])
+        if any(isinstance(o, dict) and _key(o) == pkg.key for o in (overrides if isinstance(overrides, list) else [])):
+            return ()  # uv takes the override's range in place of every package's requirement
+        if pkg.version is None or not releases or len(packages) != len(source.packages):
+            return ()
+        try:
+            current, newer = Version(pkg.version), [Version(v) for v in releases]
+        except InvalidVersion:
+            return ()
+        same = [j for j, p in enumerate(source.packages) if p.key == pkg.key and p.version == pkg.version]
+        if len(same) != 1:  # none, or one per source: which entry the edges name can't be told apart here
+            return ()
+        installed, child = self.installed(source, target), packages[same[0]]
+        out: list[tuple[str, str]] = []
+        for i in sorted(installed):
+            p = packages[i]
+            src, name = p.get("source"), p.get("name")
+            # A workspace member's requirement is the project's own: constraint() names it on the upgrade line.
+            if not isinstance(src, dict) or "editable" in src or "virtual" in src or not isinstance(name, str):
+                continue
+            if canonicalize_name(name) == pkg.key or not _fork_holds(p, target):
+                continue
+            extras = self._extras(source, i, target, installed)
+            if not any(
+                _narrows_to(d, child) and marker_value(d.get("marker"), target) is True for d in _edges(p, extras)
+            ):
+                continue  # the lock doesn't say this package installs the row's release here
+            requires = self._requires_of(source, i, target)
+            if requires is None:
+                continue
+            specs = [s for k, s, m in requires if k == pkg.key and s and marker_value(m, target, extras=extras) is True]
+            try:
+                allowed = SpecifierSet(",".join(specs))
+            except InvalidSpecifier:
+                continue
+            # What was read must allow the locked release, as uv's did; then it rules out every newer one with a wheel.
+            if not specs or not allowed.contains(current, prereleases=True):
+                continue
+            if not any(allowed.contains(v, prereleases=True) for v in newer):
+                out.append((name, f"{pkg.name}{','.join(dict.fromkeys(specs))}"))
+        return tuple(dict.fromkeys(out))
+
+    def installed(self, source: Source, target: Target) -> frozenset[int]:
+        if (id(source), target) not in self._installed:
+            self._installed[id(source), target] = frozenset(reachable(source, target))
+        return self._installed[id(source), target]
+
+    def _extras(self, source: Source, i: int, target: Target, installed: frozenset[int]) -> frozenset[str]:
+        """The extras a locked package is certainly installed with on `target`: those asked for by a plain dependency
+        edge (not an optional one) of an installed package whose marker holds there. Fewer extras only leave
+        requirements out, so a hold is never claimed on an extra that may be off."""
+        packages = source.uv_packages or []
+        found: set[str] = set()
+        for j in installed:
+            deps = packages[j].get("dependencies", [])
+            for d in deps if isinstance(deps, list) else []:
+                if not isinstance(d, dict) or not _narrows_to(d, packages[i]):
+                    continue
+                asked = d.get("extra", d.get("extras", []))
+                if isinstance(asked, list) and marker_value(d.get("marker"), target) is True:
+                    found |= {canonicalize_name(e) for e in asked if isinstance(e, str)}
+        return frozenset(found)
+
+    def _requires_of(self, source: Source, i: int, target: Target) -> list[_Req] | None:
+        p, pkg = (source.uv_packages or [])[i], source.packages[i]
+        src, name, version = p.get("source"), p.get("name"), p.get("version")
+        if not isinstance(src, dict) or not isinstance(name, str) or not isinstance(version, str):
+            return None
+        if "registry" not in src:  # a source tree: uv recorded what it read
+            meta = p.get("metadata")
+            return _lock_requires(meta.get("requires-dist") if isinstance(meta, dict) else None)
+        if (
+            self.private is None
+            or pypi.index_url() != pypi.DEFAULT_INDEX
+            or not pypi.is_pypi(src.get("registry"))
+            or not known_pypi(pkg, source, simple_index=self.simple_index, private=self.private)
+        ):
+            return None
+        wheels = p.get("wheels", [])
+        if not isinstance(wheels, list) or not all(isinstance(w, dict) for w in wheels):
+            return None
+        urls = [w.get("url") for w in wheels]
+        if not all(_pypi_file(u) for u in urls):
+            return None  # a wheel on another host, or a local one: its metadata isn't fetched
+        files = [(u, _filename(u)) for u in urls if isinstance(u, str)]
+        own = [f for f in files if rejection(f[1], target) is None]
+        pure = [f for f in files if f[1].endswith("-none-any.whl")]
+        if own or pure:
+            chosen = [(own or pure)[0]]
+        elif files:
+            # As deps.py does: one wheel per operating system, the target's own first, and two that must agree.
+            by_os: dict[str, tuple[str, str]] = {}
+            for f in files:
+                by_os.setdefault(_os_family(f[1].removesuffix(".whl").rsplit("-", 1)[-1]), f)
+            mine = _os_family(target.platform.replace("-", "_"))
+            chosen = sorted(by_os.values(), key=lambda f: _os_family(f[1].rsplit("-", 1)[-1]) != mine)[:2]
+            if len(chosen) < 2:
+                return None
+        else:
+            chosen = []
+        key = (name, version, *(u for u, _ in chosen))
+        if key not in self._requires:
+            self._requires[key] = self._read(name, version, [u for u, _ in chosen])
+        return self._requires[key]
+
+    def _read(self, name: str, version: str, urls: list[str]) -> list[_Req] | None:
+        try:
+            if not urls:
+                return self._from_json(name, version)
+            answers = [self._metadata(u + ".metadata") for u in urls]
+            if any(sorted(a) != sorted(answers[0]) for a in answers):
+                return None  # its wheels for other platforms list different dependencies
+            return _parsed(answers[0])
+        except InvalidRequirement:
+            return None
+        except urllib.error.HTTPError as e:
+            self.failed.setdefault(name, f"HTTP {e.code}")
+        except pypi.DeadlineExceeded:
+            self.failed.setdefault(name, "out of time")
+        except pypi.ResponseTooLarge:
+            self.failed.setdefault(name, "answer too large")
+        except Exception:  # no connection, a slow or cut-off answer, a page that isn't a metadata file
+            self.failed.setdefault(name, "no usable answer")
+        return None
+
+    def _left(self) -> tuple[float, float]:
+        """(timeout, deadline) for the next fetch; DeadlineExceeded once the run's lookups are out of time."""
+        if self._end is None:
+            self._end = pypi._clock() + DEADLINE
+        left = self._end - pypi._clock()
+        if left <= 0:
+            raise pypi.DeadlineExceeded()
+        return min(TIMEOUT, left), self._end
+
+    def _metadata(self, url: str) -> list[str]:
+        index = pypi.index_url()
+        if self.read_cache and (cached := cache.load_metadata(index, url)) is not None:
+            return cached
+        timeout, end = self._left()
+        text = pypi.fetch_text(url, max_bytes=METADATA_MAX_BYTES, timeout=timeout, attempts=1, deadline=end)
+        parsed = email.parser.Parser().parsestr(text)
+        if not parsed.get("Metadata-Version"):  # a proxy's or captive portal's page answers 200 too
+            raise ValueError("not a metadata file")
+        requires = parsed.get_all("Requires-Dist") or []
+        if self.write_cache:
+            cache.save_metadata(index, url, requires)
+        return requires
+
+    def _from_json(self, name: str, version: str) -> list[_Req] | None:
+        """PyPI's `requires_dist`, read from the release's first upload: only for a release with no wheel at all."""
+        timeout, end = self._left()
+        data = pypi.fetch_json(
+            f"{pypi.index_url()}/{quote(canonicalize_name(name))}/{quote(version)}/json",
+            timeout=timeout,
+            attempts=1,
+            max_bytes=pypi.RELEASES_MAX_BYTES,
+            deadline=end,
+        )
+        files = data.get("urls") if isinstance(data, dict) else None
+        info = data.get("info") if isinstance(data, dict) else None
+        listed = info.get("requires_dist") if isinstance(info, dict) else None
+        if not isinstance(files, list) or not all(isinstance(f, dict) for f in files):
+            return None
+        if any(not isinstance(f.get("filename"), str) or f["filename"].endswith(".whl") for f in files):
+            return None  # it has wheels the lock doesn't list: their metadata is what counts
+        if not isinstance(listed, list) or not all(isinstance(r, str) for r in listed):
+            return None  # an old sdist's metadata may leave them out even when setup.py has some
+        return _parsed(listed)
 
 
 def transitive(row: Row, target: Target, source: Source) -> bool:

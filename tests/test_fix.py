@@ -10,7 +10,7 @@ from conftest import FAKE_INDEX
 from packaging.requirements import Requirement
 from test_cli import _assert_matches_output_schema, run
 
-from wheelgap import cache, cli, fix, gapwheels, pypi
+from wheelgap import cache, cli, fix, gapwheels, pypi, suggest
 from wheelgap.check import Row, Status
 from wheelgap.sources import Package, Source, load_inputs
 from wheelgap.targets import build_targets
@@ -2192,3 +2192,287 @@ def test_fix_deps_says_pins_only_for_a_line_that_pins(line, what):
     source = Source("requirements.txt", kind="requirements", specs=[line], deps_paths={target: {}})
     cell = fix.Cell(Row(Package("x", "1"), {target: Status.SOURCE}), target, source, fix.UPGRADE, "2")
     assert fix.how(source, [cell]) == [f"In requirements.txt, change the {what} to x==2."]
+
+
+class MetadataFiles:
+    """Wheel metadata files (PEP 658) served through pypi.fetch_text: .files maps a file name on
+    files.pythonhosted.org to its bytes (or an exception to raise; any other name or host is a 404), .calls lists the
+    URLs asked for and .options each request's (timeout, attempts, deadline)."""
+
+    def __init__(self):
+        self.files: dict[str, object] = {}
+        self.calls: list[str] = []
+        self.options: list[tuple[float, int, float | None]] = []
+
+
+@pytest.fixture
+def meta(monkeypatch):
+    served = MetadataFiles()
+
+    def fetch_text(url, max_bytes, timeout=20.0, attempts=4, deadline=None):
+        served.calls.append(url)
+        served.options.append((timeout, attempts, deadline))
+        host, _, path = url.removeprefix("https://").partition("/")
+        body = served.files.get(path.rpartition("/")[2]) if host == "files.pythonhosted.org" else None
+        if body is None:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)  # type: ignore[arg-type]
+        if isinstance(body, BaseException):
+            raise body
+        return body.decode()  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(pypi, "fetch_text", fetch_text)
+    return served
+
+
+PYPI_FILES = "https://files.pythonhosted.org/packages/ab/cd"
+PARENT_WHEEL = "parentpkg-1.0-py3-none-any.whl"
+CHILD_RELEASES = {
+    "1.0": ["childpkg-1.0.tar.gz"],
+    "2.0": [
+        "childpkg-2.0-cp313-cp313-win_arm64.whl",
+        "childpkg-2.0-cp313-cp313-musllinux_1_2_x86_64.whl",
+        "childpkg-2.0.tar.gz",
+    ],
+}
+
+
+def metadata(*requires, name="parentpkg", version="1.0"):
+    """A wheel's METADATA file (PEP 658), as files.pythonhosted.org serves it."""
+    lines = [
+        "Metadata-Version: 2.1",
+        f"Name: {name}",
+        f"Version: {version}",
+        *(f"Requires-Dist: {r}" for r in requires),
+    ]
+    return ("\n".join(lines) + "\n").encode()
+
+
+def held_lock(
+    app_deps='[{ name = "parentpkg" }]',
+    parent_source='{ registry = "https://pypi.org/simple" }',
+    parent_wheels=f'[{{ url = "{PYPI_FILES}/{PARENT_WHEEL}" }}]',
+    parent_extra="",
+    tail="",
+):
+    """app -> parentpkg 1.0 -> childpkg 1.0, which only has an sdist; childpkg 2.0 has the wheels (CHILD_RELEASES)."""
+    return (
+        'version = 1\nrequires-python = ">=3.13"\n\n'
+        '[[package]]\nname = "app"\nversion = "0.1.0"\nsource = { editable = "." }\n'
+        f"dependencies = {app_deps}\n\n"
+        f'[[package]]\nname = "parentpkg"\nversion = "1.0"\nsource = {parent_source}\n'
+        'dependencies = [{ name = "childpkg" }]\n'
+        + (f"wheels = {parent_wheels}\n" if parent_wheels is not None else "")
+        + parent_extra
+        + '\n[[package]]\nname = "childpkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        f'sdist = {{ url = "{PYPI_FILES}/childpkg-1.0.tar.gz" }}\n' + tail
+    )
+
+
+HELD_WIN = "childpkg 1.0: another package's requirement on it rules out the newer release with a wheel for win-arm64"
+
+
+def test_fix_uv_lock_held_back_by_locked_parent(capsys, fake_pypi, meta, gap_wheels, tmp_path, monkeypatch):
+    # A locked parent's exact pin on a transitive dependency rules out upgrading that child (#840): read from the
+    # METADATA of the parent's own wheel on files.pythonhosted.org, never from PyPI's JSON.
+    monkeypatch.setitem(FAKE_INDEX, "childpkg", CHILD_RELEASES)
+    meta.files[PARENT_WHEEL + ".metadata"] = metadata("childpkg==1.0")
+    (tmp_path / "uv.lock").write_text(held_lock(), encoding="utf-8")
+    _, out, err = run(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "win-arm64", "--fix")
+    assert "uv lock --upgrade-package childpkg" not in out
+    assert (
+        f"{HELD_WIN} (its 2.0 has the wheel, but parentpkg requires childpkg==1.0: upgrade or relax parentpkg first)"
+    ) in out
+    assert meta.calls == [f"{PYPI_FILES}/{PARENT_WHEEL}.metadata"]
+    timeout, attempts, deadline = meta.options[0]  # bounded: tried once, within suggest's limits
+    assert attempts == 1 and timeout <= suggest.TIMEOUT and deadline is not None
+    assert not [u for u in fake_pypi if "/parentpkg/" in u]
+    assert "couldn't read the requirements" not in err
+    _, data, _ = gap_wheels_json(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "win-arm64", "--fix")
+    child = next(p for p in data["packages"] if p["name"] == "childpkg")
+    assert child["fix"]["win-arm64"] == {
+        "kind": "none",
+        "reason": "held_back",
+        "abi3_only": False,
+        "build_packages": None,
+    }
+
+
+def test_fix_uv_lock_held_back_overrides(capsys, fake_pypi, meta, gap_wheels, tmp_path, monkeypatch):
+    # uv takes a [manifest] override's range in place of every package's requirement: the upgrade stands, unread.
+    monkeypatch.setitem(FAKE_INDEX, "childpkg", CHILD_RELEASES)
+    meta.files[PARENT_WHEEL + ".metadata"] = metadata("childpkg==1.0")
+    lock = held_lock(tail='\n[manifest]\noverrides = [{ name = "childpkg" }]\n')
+    (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "win-arm64", "--fix")
+    assert "childpkg 1.0 -> 2.0: win-arm64" in out
+    assert "uv lock --upgrade-package childpkg" in out
+    assert not [u for u in meta.calls if u.endswith(".metadata")]
+
+
+@pytest.mark.parametrize(
+    "body,why",
+    [
+        (None, "HTTP 404"),  # no metadata file
+        (urllib.error.URLError("refused"), "no usable answer"),
+        (b"<html>captive portal</html>\n", "no usable answer"),  # 200, but no Metadata-Version: not a metadata file
+    ],
+)
+def test_fix_uv_lock_held_back_unread_metadata_says_so(
+    capsys, fake_pypi, meta, gap_wheels, tmp_path, monkeypatch, body, why
+):
+    # A parent whose wheel's metadata can't be read is never claimed to hold the package back, nor read from PyPI's
+    # JSON instead (it's read from the release's first upload, which may not be that wheel): the upgrade line stays,
+    # with a note that says what couldn't be checked.
+    monkeypatch.setitem(FAKE_INDEX, "childpkg", CHILD_RELEASES)
+    if body is not None:
+        meta.files[PARENT_WHEEL + ".metadata"] = body
+    (tmp_path / "uv.lock").write_text(held_lock(), encoding="utf-8")
+    _, out, err = run(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "win-arm64", "--fix")
+    assert "rules out the newer release" not in out
+    assert "childpkg 1.0 -> 2.0: win-arm64" in out
+    assert (
+        f"wheelgap: note: --fix couldn't read the requirements of 1 locked package (parentpkg ({why})), so it can't "
+        "say whether it holds an upgrade back"
+    ) in err
+    assert not [u for u in fake_pypi if "/parentpkg/" in u]
+    assert cache.load_metadata(pypi.index_url(), f"{PYPI_FILES}/{PARENT_WHEEL}.metadata") is None
+
+
+def test_fix_uv_lock_held_back_markers_and_extras(capsys, fake_pypi, meta, gap_wheels, tmp_path, monkeypatch):
+    # The parent's requirements under their markers, on each target, with the extras the lock installs it with:
+    # `childpkg<2; extra == "strict"` holds only once an edge asks for parentpkg[strict].
+    monkeypatch.setitem(FAKE_INDEX, "childpkg", CHILD_RELEASES)
+    meta.files[PARENT_WHEEL + ".metadata"] = metadata(
+        'childpkg==1.0; sys_platform == "win32"',
+        'childpkg>=1; sys_platform != "win32"',
+        'childpkg<2; extra == "strict"',
+    )
+    strict = '\n[package.optional-dependencies]\nstrict = [{ name = "childpkg" }]\n'
+    targets = ("-p", "3.13", "-t", "win-arm64,musl-x86_64", "--fix")
+    (tmp_path / "uv.lock").write_text(held_lock(parent_extra=strict), encoding="utf-8")
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), *targets)
+    assert f"{HELD_WIN} (its 2.0 has the wheel, but parentpkg requires childpkg==1.0:" in out
+    assert "childpkg 1.0 -> 2.0: musl-x86_64" in out  # no extra asked for: childpkg>=1 there
+
+    lock = held_lock(app_deps='[{ name = "parentpkg", extra = ["strict"] }]', parent_extra=strict)
+    (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), *targets)
+    assert "childpkg 1.0 -> 2.0" not in out
+    assert "the newer release with a wheel for musl-x86_64" in out or "for win-arm64, musl-x86_64" in out
+    assert "parentpkg requires childpkg>=1,<2" in out
+
+
+def test_fix_uv_lock_held_back_forked_parent(capsys, fake_pypi, meta, gap_wheels, tmp_path, monkeypatch):
+    # uv locked parentpkg 1.0 (which pins childpkg==1.0) for Python 3.12 only, and 2.0 for 3.13: on 3.13 the 1.0
+    # pin holds nothing back.
+    monkeypatch.setitem(FAKE_INDEX, "childpkg", CHILD_RELEASES)
+    meta.files[PARENT_WHEEL + ".metadata"] = metadata("childpkg==1.0")
+    meta.files["parentpkg-2.0-py3-none-any.whl.metadata"] = metadata("childpkg>=1", version="2.0")
+    lock = (
+        'version = 1\nrequires-python = ">=3.12"\n'
+        "resolution-markers = [\"python_full_version >= '3.13'\", \"python_full_version < '3.13'\"]\n\n"
+        '[[package]]\nname = "app"\nversion = "0.1.0"\nsource = { editable = "." }\n'
+        "dependencies = [\n"
+        '    { name = "parentpkg", version = "1.0", marker = "python_full_version < \'3.13\'" },\n'
+        '    { name = "parentpkg", version = "2.0", marker = "python_full_version >= \'3.13\'" },\n]\n\n'
+        '[[package]]\nname = "parentpkg"\nversion = "1.0"\nsource = { registry = "https://pypi.org/simple" }\n'
+        "resolution-markers = [\"python_full_version < '3.13'\"]\n"
+        'dependencies = [{ name = "childpkg" }]\n'
+        f'wheels = [{{ url = "{PYPI_FILES}/{PARENT_WHEEL}" }}]\n\n'
+        '[[package]]\nname = "parentpkg"\nversion = "2.0"\nsource = { registry = "https://pypi.org/simple" }\n'
+        "resolution-markers = [\"python_full_version >= '3.13'\"]\n"
+        'dependencies = [{ name = "childpkg" }]\n'
+        f'wheels = [{{ url = "{PYPI_FILES}/parentpkg-2.0-py3-none-any.whl" }}]\n\n'
+        '[[package]]\nname = "childpkg"\nversion = "1.0"\nsource = { registry = "https://pypi.org/simple" }\n'
+        f'sdist = {{ url = "{PYPI_FILES}/childpkg-1.0.tar.gz" }}\n'
+    )
+    (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "win-arm64", "--fix")
+    assert "rules out the newer release" not in out
+    assert "childpkg 1.0 -> 2.0: win-arm64" in out
+    assert f"{PYPI_FILES}/{PARENT_WHEEL}.metadata" not in meta.calls
+
+
+@pytest.mark.parametrize(
+    "requirement,held",
+    [
+        ("childpkg!=2.0", False),  # 2.0 is out, but 2.1 also has the wheel and is allowed
+        ("childpkg!=2.0,<2.1", True),  # every release with the wheel is out (as packaging writes the set)
+    ],
+)
+def test_fix_uv_lock_held_back_only_when_every_release_is_out(
+    capsys, fake_pypi, meta, gap_wheels, tmp_path, monkeypatch, requirement, held
+):
+    releases = {**CHILD_RELEASES, "2.1": ["childpkg-2.1-cp313-cp313-win_arm64.whl", "childpkg-2.1.tar.gz"]}
+    monkeypatch.setitem(FAKE_INDEX, "childpkg", releases)
+    meta.files[PARENT_WHEEL + ".metadata"] = metadata(requirement)
+    (tmp_path / "uv.lock").write_text(held_lock(), encoding="utf-8")
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "win-arm64", "--fix")
+    assert (HELD_WIN in out) is held
+    assert (f"parentpkg requires {requirement}:" in out) is held
+    assert ("childpkg 1.0 -> 2.0: win-arm64" in out) is not held
+
+
+@pytest.mark.parametrize(
+    "registry,url",
+    [
+        ("https://pypi.org/simple", f"https://files.example/{PARENT_WHEEL}"),  # a file host that isn't PyPI's
+        ("https://pypi.org/simple", f"http://files.pythonhosted.org/packages/ab/cd/{PARENT_WHEEL}"),
+        ("https://pypi.example/simple", f"{PYPI_FILES}/{PARENT_WHEEL}"),  # another index
+    ],
+)
+def test_fix_uv_lock_held_back_reads_pypi_files_only(
+    capsys, fake_pypi, meta, gap_wheels, tmp_path, monkeypatch, registry, url
+):
+    # A parent's metadata is fetched only from files.pythonhosted.org, for a package from PyPI: nothing else gets
+    # its name, and without its requirements there's no claim.
+    monkeypatch.setitem(FAKE_INDEX, "childpkg", CHILD_RELEASES)
+    meta.files[PARENT_WHEEL + ".metadata"] = metadata("childpkg==1.0")
+    lock = held_lock(parent_source=f'{{ registry = "{registry}" }}', parent_wheels=f'[{{ url = "{url}" }}]')
+    (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+    _, out, err = run(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "win-arm64", "--fix")
+    assert "rules out the newer release" not in out
+    assert "childpkg 1.0 -> 2.0: win-arm64" in out
+    assert not [u for u in meta.calls if u.endswith(".metadata")]
+    assert not [u for u in fake_pypi if "/parentpkg" in u]
+    assert "couldn't read the requirements" not in err
+
+
+def test_fix_uv_lock_held_back_by_a_source_tree(capsys, fake_pypi, meta, gap_wheels, tmp_path, monkeypatch):
+    # A path dependency's requirements are in the lock ([package.metadata] requires-dist): read there, no request.
+    monkeypatch.setitem(FAKE_INDEX, "childpkg", CHILD_RELEASES)
+    tree = '\n[package.metadata]\nrequires-dist = [{ name = "childpkg", specifier = "==1.0" }]\n'
+    lock = held_lock(parent_source='{ directory = "libs/parentpkg" }', parent_wheels=None, parent_extra=tree)
+    (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "win-arm64", "--fix")
+    assert f"{HELD_WIN} (its 2.0 has the wheel, but parentpkg requires childpkg==1.0:" in out
+    assert not [u for u in meta.calls if u.endswith(".metadata")]
+    assert not [u for u in fake_pypi if "/parentpkg" in u]
+
+
+@pytest.mark.parametrize(
+    "files,held", [(["parentpkg-1.0.tar.gz"], True), ([PARENT_WHEEL, "parentpkg-1.0.tar.gz"], False)]
+)
+def test_fix_uv_lock_held_back_json_only_without_wheels(
+    capsys, fake_pypi, meta, gap_wheels, tmp_path, monkeypatch, files, held
+):
+    # A parent the lock lists no wheel for: PyPI's JSON requires_dist counts only when the release has no wheel at
+    # all (else it's read from whichever file was uploaded first, and a wheel's metadata is what pip and uv read).
+    monkeypatch.setitem(FAKE_INDEX, "childpkg", CHILD_RELEASES)
+    monkeypatch.setitem(FAKE_INDEX, "parentpkg", {"1.0": files})
+    served = pypi.fetch_json
+
+    def with_requires(url, *args, **kwargs):
+        data = served(url, *args, **kwargs)
+        if url.endswith("/parentpkg/1.0/json"):
+            data["info"]["requires_dist"] = ["childpkg==1.0"]
+        return data
+
+    monkeypatch.setattr(pypi, "fetch_json", with_requires)
+    lock = held_lock(parent_wheels=None, parent_extra=f'sdist = {{ url = "{PYPI_FILES}/parentpkg-1.0.tar.gz" }}\n')
+    (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "win-arm64", "--fix")
+    assert f"{pypi.index_url()}/parentpkg/1.0/json" in fake_pypi
+    assert (HELD_WIN in out) is held
+    assert ("childpkg 1.0 -> 2.0: win-arm64" in out) is not held

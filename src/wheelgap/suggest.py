@@ -132,6 +132,10 @@ class Suggestion:
     # (what the cutoff must be moved past). A target here is in none of the fields above.
     cutoff: datetime | None = None
     beyond: dict[Target, tuple[str, datetime]] = field(default_factory=dict)
+    # gap targets -> every newer release with a live wheel for it, lowest first, uploaded before the cutoff or not and
+    # whatever it drops elsewhere: --fix claims another package holds the package back only when its requirement
+    # leaves out every one of them (#840). Set by suggest() only; not part of what a suggestion is.
+    wheeled: dict[Target, tuple[str, ...]] = field(default_factory=dict, compare=False, repr=False)
 
 
 def suggest(
@@ -149,7 +153,9 @@ def suggest(
     With uv's exclude-newer `cutoff`, only the files uploaded before it count (#822), as uv sees them; a gap target
     that no release fits then, but one uploaded after the cutoff does, goes in `beyond` instead."""
     targets, keep = list(targets), list(keep)
-    within = _pick(releases, pinned, targets, keep, cutoff)
+    newer, seen = _candidates(releases, pinned), _Seen()  # no cutoff: wheeled counts every release
+    wheeled = {t: tuple(v for v in newer if _has_wheel(releases, v, t, seen)) for t in targets}
+    within = replace(_pick(releases, pinned, targets, keep, cutoff), wheeled=wheeled)
     if cutoff is None or not (rest := [t for t in targets if t not in within.found and t not in within.loses]):
         return replace(within, cutoff=cutoff)
     past = _pick(releases, pinned, rest, keep, None)

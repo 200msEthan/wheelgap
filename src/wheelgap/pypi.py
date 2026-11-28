@@ -253,11 +253,15 @@ def fetch_json(
         return _request(req, timeout, attempts, lambda resp: json.loads(_read_capped(resp, max_bytes)))
 
 
-def fetch_text(url: str, max_bytes: int, timeout: float = 20.0, attempts: int = 4) -> str:
-    """GET a small text document, such as a wheel's PEP 658 metadata file (see _request for what is retried)."""
+def fetch_text(
+    url: str, max_bytes: int, timeout: float = 20.0, attempts: int = 4, deadline: float | None = None
+) -> str:
+    """GET a small text document, such as a wheel's PEP 658 metadata file (see _request for what is retried). With
+    `deadline` (a _clock() value), the request is cut off then (DeadlineExceeded): see _deadline_watch."""
     headers = {"User-Agent": f"wheelgap/{__version__}", "Accept-Encoding": "gzip"}
     req = urllib.request.Request(url, headers=headers)
-    return _request(req, timeout, attempts, lambda resp: _read_capped(resp, max_bytes).decode("utf-8", "replace"))
+    with _deadline_watch(deadline):
+        return _request(req, timeout, attempts, lambda resp: _read_capped(resp, max_bytes).decode("utf-8", "replace"))
 
 
 # A project's JSON API page lists every file of every release: grpcio's is about 10 MB, numpy's about 4 MB.

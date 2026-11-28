@@ -3359,7 +3359,22 @@ def _main(argv: list[str], project: Path | None = None) -> int:
         if upgrades is None:
             upgrades, unlooked = release_lookups(gaps, targets, sources, index_url, quiet, flag="--fix")
         source_of = {id(p): s for s in sources for original in s.packages for p in original.variants}
-        fix_cells = fix.plan(gaps, targets, source_of, upgrades, fills or [], unlooked)
+        # A uv.lock's packages' requirements on a gap package, read only from PyPI's own hosts (#840).
+        parents = fix.UvParents(
+            private=origin.private_names(sources, simple_index=index_url),
+            simple_index=index_url,
+            read_cache=not (args.no_cache or args.online),
+            write_cache=not args.no_cache,
+        )
+        fix_cells = fix.plan(gaps, targets, source_of, upgrades, fills or [], unlooked, parents)
+        if parents.failed and not quiet:
+            n = len(parents.failed)
+            which = _names([f"{name} ({why})" for name, why in parents.failed.items()])
+            print(
+                f"wheelgap: note: --fix couldn't read the requirements of {n} locked package{'s' * (n != 1)} "
+                f"({which}), so it can't say whether {'they hold' if n != 1 else 'it holds'} an upgrade back",
+                file=sys.stderr,
+            )
         if look_up_build and build_info is None:  # --fix alone: only the sdists of gaps with no fix (#814)
             build_info = build_lookups(fix.buildable_rows(fix_cells))
         if build_info:
