@@ -2502,6 +2502,36 @@ _COMMENT_RE = re.compile(r"\s#")
 _FULL_LINE_COMMENT_RE = re.compile(r"^\s*#")
 _VIA_COMMENT_RE = re.compile(r"^#\s*via\b")
 
+# pip's ARCHIVE_EXTENSIONS (pip/_internal/utils/filetypes.py): a line ending in one is a local file to pip.
+_ARCHIVE_SUFFIXES = (
+    ".whl",
+    ".zip",
+    ".tar.gz",
+    ".tgz",
+    ".tar",
+    ".tar.bz2",
+    ".tbz",
+    ".tar.xz",
+    ".txz",
+    ".tlz",
+    ".tar.lz",
+    ".tar.lzma",
+)
+
+
+def _looks_like_path(line: str) -> bool:
+    """A requirement line pip treats as a path: a separator, a leading dot, or a local archive name (#820).
+
+    A URL is not a path even when it has separators or ends in ``.whl``; callers check for one first.
+    """
+    return (
+        "/" in line
+        or os.sep in line
+        or (os.altsep is not None and os.altsep in line)
+        or line.startswith(".")
+        or line.lower().endswith(_ARCHIVE_SUFFIXES)
+    )
+
 
 # pip options that point at an index or a folder of distributions other than PyPI's (or turn PyPI off).
 # --pypi-url is pip's other name for --index-url.
@@ -3670,7 +3700,17 @@ def _read_requirements(
                     raise _include_error(path, number, line, e, stack) from e
                 pkgs.extend(included)
                 continue
-            if line.startswith("-e ") or line.startswith("--editable"):
+            # pip's optparse takes -e's value attached too (-e./pkg, -e.) and --editable's after '='.
+            if line.startswith("-e ") or (line.startswith("--editable") and line[10:11].isspace()):
+                editable = line.split(None, 1)[-1].strip()
+            elif line.startswith("-e") and len(line) > 2:
+                editable = line[2:].strip()
+            elif line.startswith("--editable="):
+                editable = line[len("--editable=") :].strip()
+            else:
+                editable = None
+            if editable is not None:
+                editable = editable.strip("\"'")
                 if format_control is not None:
                     # pip's parser callbacks apply `-e ./pkg --all-releases demo` and `-e ./pkg --no-binary demo` as
                     # it reads the line, though the line is a requirement to pip (pip 26.3 ran both).
@@ -3678,7 +3718,7 @@ def _read_requirements(
                     where = _shown(path, stack) + (f":{number}" if number is not None else "")
                     _apply_release_options(line, format_control, where, handled=False)
                 if not already_seen:
-                    name = line.split("#egg=", 1)[1] if "#egg=" in line else line.split(None, 1)[-1]
+                    name = editable.split("#egg=", 1)[1] if "#egg=" in editable else editable
                     append(Package(name, None, skip="editable", origin=_shown(path, stack)))
                 continue
             if line.startswith("-"):
@@ -3716,7 +3756,9 @@ def _read_requirements(
             if hashed and compiler_signs is not None and not constraint:
                 compiler_signs.append("hash")
             line = " ".join(words[:first_option]).strip()
-            if line.startswith((".", "/")):
+            # pip splits off a marker before deciding (parse_req_from_line: at ";" for a non-URL), so a "/" in a marker
+            # (platform_version != "a/b") doesn't make the name a path.
+            if "://" not in line and _looks_like_path(line.split(";", 1)[0].strip()):
                 append(Package(line, None, skip="path", origin=_shown(path, stack), hashes=req_hashes))
                 continue
             if "://" in line and not _NAMED_URL_RE.match(line):
