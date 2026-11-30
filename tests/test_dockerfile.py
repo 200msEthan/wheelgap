@@ -3144,7 +3144,7 @@ def test_cli_dockerfile_inputs_uv_sync_pin_must_be_checked(
         ("3.12", "ENV UV_PYTHON_DOWNLOADS=NEVER", True),
         ("3.12", "ARG UV_PYTHON_DOWNLOADS=never", True),
         ("3.12", "ARG DL=never\nENV UV_PYTHON_DOWNLOADS=$DL", True),
-        ("3.12", "ARG DL=$OTHER\nENV UV_PYTHON_DOWNLOADS=$DL", True),  # a value wheelgap can't tell
+        ("3.12", "ENV UV_PYTHON_DOWNLOADS=auto\nARG UV_PYTHON_DOWNLOADS=auto", True),  # a value wheelgap can't tell
         ("3.12", "ENV UV_PYTHON_DOWNLOADS=never\nENV MSG=hello\\ world", True),
         ("3.13t", "--no-python-downloads", True),
         ("3.12", "RUN UV_PYTHON_DOWNLOADS=never", True),
@@ -5885,9 +5885,17 @@ def test_dockerfile_requirements_reads_pip_installs_whatever_the_uv_settings(tmp
 @pytest.mark.parametrize(
     ("body", "error"),
     [
-        # A value wheelgap can't resolve isn't known to be one uv refuses.
+        # A RUN value wheelgap can't resolve isn't known to be one uv refuses; an ENV value built from an undeclared
+        # name (or inside single quotes, where BuildKit keeps `$NAME` literal) is refused.
         (f"RUN UV_HTTP_TIMEOUT=$TIMEOUT {_UV_PIP}\n", None),
-        (f"ENV UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n", None),
+        (f"ENV UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n", ":5: ENV UV_LINK_MODE .*uv may refuse"),
+        (f"ENV UV_NO_CACHE=$MODE\nRUN {_UV_PIP}\n", ":5: ENV UV_NO_CACHE .*uv may refuse"),
+        (f"ARG MODE=copy\nENV UV_LINK_MODE='$MODE'\nRUN {_UV_PIP}\n", r":6: ENV UV_LINK_MODE=\$MODE is not a value uv"),
+        (f'ARG MODE=copy\nENV UV_LINK_MODE="$MODE"\nRUN {_UV_PIP}\n', None),
+        (
+            f"ARG MODE=copy\nENV UV_LINK_MODE=\"'$MODE'\"\nRUN {_UV_PIP}\n",
+            ":6: ENV UV_LINK_MODE='copy' is not a value uv",
+        ),
         # uv reads an empty number setting as unset, but refuses an empty switch.
         (f"ENV UV_HTTP_TIMEOUT=\nRUN {_UV_PIP}\n", None),
         (f"ENV UV_NO_CACHE=\nRUN {_UV_PIP}\n", ":5: ENV UV_NO_CACHE= is not a value uv takes"),
@@ -5982,8 +5990,10 @@ def test_dockerfile_requirements_reads_pip_installs_whatever_the_uv_settings(tmp
         (f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy; getopts a UV_LINK_MODE; {_UV_PIP}\n", "getopts"),
         (
             f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy; : $((UV_LINK_MODE=1)); {_UV_PIP}\n",
-            ":5: ENV UV_LINK_MODE=bo",
+            ":6: .*UV_LINK_MODE",
         ),
+        (f"RUN export UV_LINK_MODE; : $((UV_LINK_MODE=1)); {_UV_PIP}\n", ":5: .*UV_LINK_MODE.*uv may refuse"),
+        (f"RUN export UV_LINK_MODE; : $((UV_LINK_MODE=1)); {_UV_PIP} --link-mode copy\n", None),
         (f"RUN export UV_LINK_MODE; : ${{UV_LINK_MODE:=bogus}}; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not"),
         (
             f"RUN unset UV_LINK_MODE; : ${{UV_LINK_MODE:=bogus}}; export UV_LINK_MODE; {_UV_PIP}\n",
@@ -6006,6 +6016,11 @@ def test_dockerfile_requirements_reads_pip_installs_whatever_the_uv_settings(tmp
         (f"ENV UV_HTTP_TIMEOUT=30s\nARG MODE\nENV M2=$MODE\nENV UV_HTTP_TIMEOUT=$M2\nRUN {_UV_PIP}\n", ":5: ENV UV_"),
         (f"ENV UV_LINK_MODE=bogus\nARG MODE\nENV UV_LINK_MODE=copy$MODE\nRUN {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bo"),
         (f"ARG MODE=1\nARG MODE\nENV UV_NO_CACHE=$MODE\nRUN {_UV_PIP}\n", None),  # the first value stays
+        # A value built from a name nothing in the stage declares may be "" or anything the image sets (#880): through
+        # an ARG, and in an ARG of the setting itself.
+        (f"ARG LM=$OTHER\nENV UV_LINK_MODE=$LM\nRUN {_UV_PIP}\n", ":6: ENV UV_LINK_MODE"),
+        (f"ARG UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n", ":5: ARG UV_LINK_MODE"),
+        (f"ARG MODE=copy\nARG UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n", None),
         # A prefix before a special builtin stays set only in a POSIX shell: not in bash, or after `command`.
         (f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy : && {_UV_PIP}\n", None),
         (f"{_BASH}ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy : && {_UV_PIP}\n", ":6: ENV UV_LINK_MODE=bogus is not"),
