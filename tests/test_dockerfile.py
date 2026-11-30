@@ -3144,7 +3144,7 @@ def test_cli_dockerfile_inputs_uv_sync_pin_must_be_checked(
         ("3.12", "ENV UV_PYTHON_DOWNLOADS=NEVER", True),
         ("3.12", "ARG UV_PYTHON_DOWNLOADS=never", True),
         ("3.12", "ARG DL=never\nENV UV_PYTHON_DOWNLOADS=$DL", True),
-        ("3.12", "ARG DL\nENV UV_PYTHON_DOWNLOADS=$DL", True),
+        ("3.12", "ARG DL=$OTHER\nENV UV_PYTHON_DOWNLOADS=$DL", True),  # a value wheelgap can't tell
         ("3.12", "ENV UV_PYTHON_DOWNLOADS=never\nENV MSG=hello\\ world", True),
         ("3.13t", "--no-python-downloads", True),
         ("3.12", "RUN UV_PYTHON_DOWNLOADS=never", True),
@@ -5850,6 +5850,7 @@ _UV_VALUE_CASES = [
 
 _UV = "COPY --from=ghcr.io/astral-sh/uv:0.9.1 /uv /uvx /bin/\n"
 _UV_PIP = "uv pip install --system -r requirements.txt"
+_BASH = 'SHELL ["/bin/bash", "-c"]\n'
 _UV_VALUE_FORMS = ["ENV {0}={1}", "ENV {0} {1}", "ARG {0}={1}", "ENV A=1 {0}={1} B=2"]
 
 
@@ -5863,7 +5864,8 @@ def test_dockerfile_requirements_reads_uv_settings_with_a_value_uv_takes(tmp_pat
     assert lines == [5]
 
 
-@pytest.mark.parametrize(("name", "good", "bad"), _UV_VALUE_CASES)
+# `--system` on _UV_PIP is the flag UV_SYSTEM_PYTHON is the default of: uv doesn't parse the setting then.
+@pytest.mark.parametrize(("name", "good", "bad"), [case for case in _UV_VALUE_CASES if case[0] != "UV_SYSTEM_PYTHON"])
 @pytest.mark.parametrize(
     ("body", "keyword"),
     [*((form + f"\nRUN {_UV_PIP}\n", form[:4]) for form in _UV_VALUE_FORMS), ("RUN {0}={1} " + _UV_PIP + "\n", "")],
@@ -5912,6 +5914,151 @@ def test_dockerfile_requirements_reads_pip_installs_whatever_the_uv_settings(tmp
         # uv lowercases ASCII letters only: a long s (U+017F) isn't an s to it.
         (f"ENV UV_NO_CACHE=ye\u017f\nRUN {_UV_PIP}\n", ":5: ENV UV_NO_CACHE=ye\u017f is not a value uv takes"),
         (f"ENV UV_PYTHON_DOWNLOADS=fal\u017fe\nRUN {_UV_PIP}\n", ":5: ENV UV_PYTHON_DOWNLOADS=fal\u017fe is not"),
+        # A flag on the command wins over the setting it is the default of: uv never parses the setting (#843).
+        (f"ENV UV_SYSTEM_PYTHON=x\nRUN {_UV_PIP}\n", None),
+        (f"ENV UV_LINK_MODE=bogus\nRUN {_UV_PIP} --link-mode copy\n", None),
+        (f"ENV UV_COMPILE_BYTECODE=2\nRUN {_UV_PIP} --compile\n", None),
+        (f"ENV UV_COMPILE_BYTECODE=2\nRUN {_UV_PIP} --compile-bytecode\n", None),
+        (f"ENV UV_BREAK_SYSTEM_PACKAGES=maybe\nRUN {_UV_PIP} --break-system-packages\n", None),
+        (f"RUN UV_LINK_MODE=bogus {_UV_PIP} --link-mode=copy\n", None),
+        # Settings read through uv's environment options are parsed whatever the flags.
+        (f"ENV UV_NO_CACHE=x\nRUN {_UV_PIP} --no-cache\n", ":5: ENV UV_NO_CACHE=x is not a value uv takes"),
+        (f"ENV UV_LINK_MODE=bogus\nRUN {_UV_PIP} --compile\n", ":5: ENV UV_LINK_MODE=bogus is not"),
+        # A RUN's value reaches only the commands that see it: a prefix its own command, an export the later ones.
+        (f"RUN UV_LINK_MODE=bogus echo hi && {_UV_PIP}\n", None),
+        (f"RUN UV_NO_CACHE=x pip install idna==3.7 && {_UV_PIP}\n", None),
+        (f"RUN {_UV_PIP} && export UV_LINK_MODE=bogus\n", None),
+        # A bare refused value counts even with no ENV or `export`: the base image may export the name.
+        (f"RUN UV_LINK_MODE=bogus; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not a value uv takes"),
+        (f"RUN UV_LINK_MODE=bogus; UV_LINK_MODE=copy; {_UV_PIP}\n", None),
+        (f"RUN for UV_LINK_MODE in bogus; do :; done; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not a value uv"),
+        (f"RUN export UV_LINK_MODE=bogus && {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not a value uv takes"),
+        (f"RUN UV_LINK_MODE=bogus; export UV_LINK_MODE; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not"),
+        # `export NAME` before the value marks it exported, so the later bare assignment reaches uv.
+        (f"RUN export UV_LINK_MODE; UV_LINK_MODE=bogus; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not"),
+        (f"RUN declare -x UV_LINK_MODE; UV_LINK_MODE=bogus; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not"),
+        (f"RUN export UV_LINK_MODE; unset UV_LINK_MODE; UV_LINK_MODE=bogus; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is"),
+        # Before a special builtin a NAME=value stays set in the shell, and bash as /bin/sh (Fedora, RHEL) exports it.
+        (f"ENV UV_LINK_MODE=copy\nRUN UV_LINK_MODE=bogus : && {_UV_PIP}\n", ":6: UV_LINK_MODE=bogus is not"),
+        (f"RUN UV_LINK_MODE=bogus export UV_LINK_MODE; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not"),
+        (f"RUN UV_LINK_MODE=bogus : && {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not a value uv takes"),
+        (f"RUN UV_LINK_MODE=bogus set -e; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not a value uv takes"),
+        (f"{_BASH}RUN UV_LINK_MODE=bogus : && {_UV_PIP}\n", None),  # bash outside POSIX mode drops it
+        (f"RUN set -a; UV_LINK_MODE=bogus; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not a value uv takes"),
+        (f"ENV UV_LINK_MODE=copy\nRUN UV_LINK_MODE=bogus; {_UV_PIP}\n", ":6: UV_LINK_MODE=bogus is not"),
+        (f"RUN if true; then export UV_LINK_MODE=bogus; fi; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not"),
+        # A value uv takes on the RUN replaces a refused ENV value, and so does unsetting it, for that command.
+        (f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy {_UV_PIP}\n", None),
+        (f"ENV UV_LINK_MODE=bogus\nRUN export UV_LINK_MODE=copy && {_UV_PIP}\n", None),
+        (f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy; {_UV_PIP}\n", None),
+        (f"ENV UV_LINK_MODE=bogus\nRUN unset UV_LINK_MODE && {_UV_PIP}\n", None),
+        # An assignment alone exits with its last command substitution's status, which may stop the `&&` list.
+        (f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy X=$(false) && {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is"),
+        (f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy echo hi && {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is not"),
+        (f"ENV UV_LINK_MODE=bogus\nRUN true || unset UV_LINK_MODE; {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is not"),
+        # A value wheelgap can't tell on the RUN keeps a refused one: it may be that value passed on, or empty.
+        (f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=$X {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is not"),
+        (f"ENV UV_LINK_MODE=bogus\nRUN export UV_LINK_MODE=$X && {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is not"),
+        (f"RUN export UV_LINK_MODE=bogus; export UV_LINK_MODE=$X; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not"),
+        (f"RUN export UV_LINK_MODE=bogus; UV_LINK_MODE=$X {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not"),
+        # A value uv takes in a pipeline or a subshell may not reach the commands after it.
+        (f"ENV UV_LINK_MODE=bogus\nRUN (export UV_LINK_MODE=copy); {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is not"),
+        (f"ENV UV_LINK_MODE=bogus\nRUN export UV_LINK_MODE=copy | cat; {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus"),
+        # `for`, `read`, `getopts`, `${NAME:=…}` and `$((…))` set a value too: a value uv takes before isn't credited.
+        (
+            "ENV UV_LINK_MODE=bogus\n"
+            f"RUN export UV_LINK_MODE=copy; for UV_LINK_MODE in symlnk; do :; done; {_UV_PIP}\n",
+            ":6: UV_LINK_MODE=symlnk is not a value uv takes",
+        ),
+        (f"ENV UV_LINK_MODE=copy\nRUN for UV_LINK_MODE in bogus; do :; done; {_UV_PIP}\n", ":6: UV_LINK_MODE=bogus is"),
+        (
+            f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy; read UV_LINK_MODE < f; {_UV_PIP}\n",
+            ":5: ENV UV_LINK_MODE=bogus",
+        ),
+        (
+            f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy; if true; then read UV_LINK_MODE < f; fi; {_UV_PIP}\n",
+            ":5: ENV UV_LINK_MODE=bogus is not",
+        ),
+        (f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy; getopts a UV_LINK_MODE; {_UV_PIP}\n", "getopts"),
+        (
+            f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy; : $((UV_LINK_MODE=1)); {_UV_PIP}\n",
+            ":5: ENV UV_LINK_MODE=bo",
+        ),
+        (f"RUN export UV_LINK_MODE; : ${{UV_LINK_MODE:=bogus}}; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not"),
+        (
+            f"RUN unset UV_LINK_MODE; : ${{UV_LINK_MODE:=bogus}}; export UV_LINK_MODE; {_UV_PIP}\n",
+            ":5: UV_LINK_MODE=bogus is not",
+        ),
+        (f"RUN : ${{UV_LINK_MODE:=copy}}; {_UV_PIP}\n", None),
+        # An ARG with no default and no --build-arg expands to "", which uv refuses for a switch, and so does a value
+        # made from it: an ARG's default, or an ENV that passes it on.
+        (f"ARG MODE\nENV UV_NO_CACHE=$MODE\nRUN {_UV_PIP}\n", ":6: ENV UV_NO_CACHE= is not a value uv takes"),
+        (f"ARG MODE\nENV UV_HTTP_TIMEOUT=$MODE\nRUN {_UV_PIP}\n", None),
+        (f"ARG MODE\nARG UV_NO_CACHE=$MODE\nRUN {_UV_PIP}\n", ":6: ARG UV_NO_CACHE= is not a value uv takes"),
+        (f"ARG MODE\nENV M2=$MODE\nENV UV_NO_CACHE=${{M2}}\nRUN {_UV_PIP}\n", ":7: ENV UV_NO_CACHE= is not"),
+        (f"ARG MODE\nENV UV_NO_CACHE=1$MODE\nRUN {_UV_PIP}\n", None),
+        # "" is only what the ARG may be: the image may set the name (python's sets PYTHON_VERSION), so a value made
+        # from it never replaces a refused one.
+        (
+            f"ENV UV_HTTP_TIMEOUT=30s\nARG PYTHON_VERSION\nENV UV_HTTP_TIMEOUT=$PYTHON_VERSION\nRUN {_UV_PIP}\n",
+            ":5: ENV UV_HTTP_TIMEOUT=30s is not a value uv takes",
+        ),
+        (f"ENV UV_HTTP_TIMEOUT=30s\nARG MODE\nENV M2=$MODE\nENV UV_HTTP_TIMEOUT=$M2\nRUN {_UV_PIP}\n", ":5: ENV UV_"),
+        (f"ENV UV_LINK_MODE=bogus\nARG MODE\nENV UV_LINK_MODE=copy$MODE\nRUN {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bo"),
+        (f"ARG MODE=1\nARG MODE\nENV UV_NO_CACHE=$MODE\nRUN {_UV_PIP}\n", None),  # the first value stays
+        # A prefix before a special builtin stays set only in a POSIX shell: not in bash, or after `command`.
+        (f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy : && {_UV_PIP}\n", None),
+        (f"{_BASH}ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy : && {_UV_PIP}\n", ":6: ENV UV_LINK_MODE=bogus is not"),
+        (
+            f"{_BASH}ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy export X; {_UV_PIP}\n",
+            ":6: ENV UV_LINK_MODE=bogus is",
+        ),
+        (f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy command : && {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is"),
+        # A program run by `env`, `sudo` or `nohup` doesn't change the shell's variables.
+        (f"ENV UV_LINK_MODE=bogus\nRUN env UV_LINK_MODE=copy; {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is not"),
+        (f"ENV UV_LINK_MODE=bogus\nRUN sudo export UV_LINK_MODE=copy; {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is"),
+        (f"ENV UV_LINK_MODE=bogus\nRUN nohup unset UV_LINK_MODE; {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is not"),
+        (f"RUN env UV_LINK_MODE=bogus; {_UV_PIP}\n", None),
+        # dash has no `declare`, and `local` fails outside a function: only bash's `declare` replaces the value.
+        (f"ENV UV_LINK_MODE=bogus\nRUN declare -x UV_LINK_MODE=copy; {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is"),
+        (f"ENV UV_LINK_MODE=bogus\nRUN local UV_LINK_MODE=copy; {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is not"),
+        (f"{_BASH}ENV UV_LINK_MODE=bogus\nRUN declare -x UV_LINK_MODE=copy; {_UV_PIP}\n", None),
+        # bash's `declare -p` / `typeset -p` only print, even with NAME=value operands.
+        (f"{_BASH}ENV UV_LINK_MODE=bogus\nRUN declare -p UV_LINK_MODE=copy; {_UV_PIP}\n", "ENV UV_LINK_MODE=bogus is"),
+        (f"{_BASH}ENV UV_LINK_MODE=bogus\nRUN declare -xp UV_LINK_MODE=copy; {_UV_PIP}\n", "ENV UV_LINK_MODE=bogus is"),
+        (f"{_BASH}ENV UV_LINK_MODE=bogus\nRUN typeset -p UV_LINK_MODE=copy; {_UV_PIP}\n", "ENV UV_LINK_MODE=bogus is"),
+        # `exec` with no command is a special builtin: a NAME=value before it stays in the shell.
+        (f"RUN UV_LINK_MODE=bogus exec; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not a value uv takes"),
+        # After `command` or `builtin`, `exec` is an ordinary builtin: the value doesn't stay.
+        (f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy command exec; {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is"),
+        (f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy builtin exec; {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is"),
+        (f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy exec /bin/true; {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is"),
+        # dash's `export -p` and `readonly -p` only print: they set nothing. bash's `export -p NAME=value` sets it.
+        (f"ENV UV_LINK_MODE=bogus\nRUN export -p UV_LINK_MODE=copy && {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is"),
+        (f"ENV UV_LINK_MODE=bogus\nRUN readonly -p UV_LINK_MODE=copy; {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is"),
+        (f"ENV UV_LINK_MODE=bogus\nRUN export -n UV_LINK_MODE=copy; {_UV_PIP}\n", ":5: ENV UV_LINK_MODE=bogus is"),
+        (f"RUN export -p UV_LINK_MODE=bogus; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not a value uv takes"),
+        (f"{_BASH}ENV UV_LINK_MODE=bogus\nRUN export -p UV_LINK_MODE=copy && {_UV_PIP}\n", None),
+        # Any other option of bash's (`-u`, `-i`, `-l`, `-n`) may change a value set then or later.
+        (
+            f"{_BASH}ENV UV_LINK_MODE=bogus\nRUN declare -u UV_LINK_MODE; UV_LINK_MODE=copy; {_UV_PIP}\n",
+            ":6: ENV UV_LINK_MODE=bogus is",
+        ),
+        (
+            f"{_BASH}ENV UV_LINK_MODE=bogus\nRUN declare -ix UV_LINK_MODE=copy; {_UV_PIP}\n",
+            ":6: ENV UV_LINK_MODE=bogus is",
+        ),
+        (
+            f"{_BASH}ENV UV_LINK_MODE=bogus\nRUN typeset -l UV_LINK_MODE; UV_LINK_MODE=copy {_UV_PIP}\n",
+            ":6: ENV UV_LINK_MODE=bogus is",
+        ),
+        (
+            f"{_BASH}ENV UV_LINK_MODE=bogus\nRUN export -n UV_LINK_MODE=copy; {_UV_PIP}\n",
+            ":6: ENV UV_LINK_MODE=bogus is",
+        ),
+        # A `set` word wheelgap can't read may be `-a`.
+        (f"RUN set -$FLAGS && UV_LINK_MODE=bogus && {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not a value uv takes"),
+        (f"RUN set $OPTS; UV_LINK_MODE=bogus; {_UV_PIP}\n", ":5: UV_LINK_MODE=bogus is not a value uv takes"),
     ],
 )
 def test_dockerfile_requirements_reads_uv_setting_values_edges(tmp_path, body, error):
@@ -5920,6 +6067,54 @@ def test_dockerfile_requirements_reads_uv_setting_values_edges(tmp_path, body, e
     else:
         with pytest.raises(DockerfileError, match=error):
             _inputs(tmp_path, _UV + body)
+
+
+_FINAL = f"WORKDIR /app\nCOPY requirements.txt .\n{_UV}"
+
+
+@pytest.mark.parametrize(
+    ("dockerfile", "error"),
+    [
+        # A stage built FROM another may keep the parent's ARGs or not, by BuildKit version: a value made from one is
+        # checked as "" and as the parent's value.
+        (
+            f"FROM python:3.13 AS base\nARG MODE=1\nFROM base\n{_FINAL}"
+            f"ARG MODE\nENV UV_NO_CACHE=$MODE\nRUN {_UV_PIP}\n",
+            ":8:",
+        ),
+        (f"FROM python:3.13 AS base\nARG MODE=1\nFROM base\n{_FINAL}ENV UV_NO_CACHE=$MODE\nRUN {_UV_PIP}\n", ":7:"),
+        (f"FROM python:3.13 AS base\nARG MODE=x\nFROM base\n{_FINAL}ENV UV_HTTP_TIMEOUT=$MODE\nRUN {_UV_PIP}\n", ":7:"),
+        (f"FROM python:3.13 AS base\nARG MODE=7\nFROM base\n{_FINAL}ENV UV_HTTP_TIMEOUT=$MODE\nRUN {_UV_PIP}\n", None),
+        (
+            f"FROM python:3.13 AS base\nENV MODE=1\nFROM base\n{_FINAL}"
+            f"ARG MODE\nENV UV_NO_CACHE=$MODE\nRUN {_UV_PIP}\n",
+            None,
+        ),
+        (f"FROM python:3.13 AS base\nARG MODE\nFROM base\n{_FINAL}ENV UV_NO_CACHE=$MODE\nRUN {_UV_PIP}\n", ":7:"),
+        # A stage the final one doesn't build on sets nothing for it.
+        (
+            f"FROM python:3.13 AS b\nARG MODE=1\nFROM python:3.13\n{_FINAL}"
+            f"ARG MODE\nENV UV_NO_CACHE=$MODE\nRUN {_UV_PIP}\n",
+            ":8:",
+        ),
+        # /bin/sh is bash on RHEL's images: it exports a NAME=value before a special builtin.
+        (f"FROM registry.access.redhat.com/ubi9/python-311\n{_FINAL}RUN UV_LINK_MODE=bogus : && {_UV_PIP}\n", ":5:"),
+        # An image wheelgap doesn't know may export any UV_ name, so a bare refused value counts.
+        (f"FROM myorg/base:1\n{_FINAL}RUN UV_LINK_MODE=bogus; {_UV_PIP}\n", ":5:"),
+        # A parent's ARG may be "" or the parent's value: neither replaces a refused value.
+        (
+            f"FROM python:3.13 AS base\nARG MODE=7\nFROM base\n{_FINAL}"
+            f"ENV UV_HTTP_TIMEOUT=x\nENV UV_HTTP_TIMEOUT=$MODE\nRUN {_UV_PIP}\n",
+            ":7:",
+        ),
+    ],
+)
+def test_dockerfile_requirements_reads_uv_setting_values_across_stages(tmp_path, dockerfile, error):
+    if error is None:
+        assert _inputs(tmp_path, dockerfile, head="")[0] == [dockerfile.count("\n")]
+    else:
+        with pytest.raises(DockerfileError, match=f"{error} .*is not a value uv takes"):
+            _inputs(tmp_path, dockerfile, head="")
 
 
 @pytest.mark.parametrize(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import itertools
 import json
 import math
 import os
@@ -2125,6 +2126,27 @@ _ARITHMETIC_RE = re.compile(r"\(\((.*?)\)\)", re.DOTALL)
 _ARITHMETIC_ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)", re.ASCII)
 # Builtins that set or export the variables they name: `export NAME=value`, `export NAME`, `declare -x NAME`...
 _SETTING_BUILTINS = ("export", "declare", "typeset", "readonly", "local")
+# The options of bash's setting builtins that set a value as written (`export -p NAME=value` sets it in bash, though
+# dash only prints): any other (`declare -u`, `-i`, `-l`, `-n`, `export -n`) may change or hide the value.
+# bash's `declare -p` / `typeset -p` only print, even with NAME=value operands: `p` isn't plain for them.
+_PLAIN_SETTING_OPTIONS = {"export": {"p"}, "readonly": {"p"}, "declare": set("xrg"), "typeset": set("xrg")}
+# POSIX special builtins (2.14): a NAME=value before one stays set in the shell after it (dash, ash, bash --posix).
+_SPECIAL_BUILTINS = (
+    ":",
+    ".",
+    "eval",
+    "set",
+    "shift",
+    "trap",
+    "times",
+    "unset",
+    "export",
+    "readonly",
+    "break",
+    "continue",
+    "exit",
+    "return",
+)
 
 
 def _named_variables(words: Sequence[_Word]) -> tuple[list[tuple[str, _Word]], list[str], str | None]:
@@ -2664,10 +2686,10 @@ _GIT_CLONE_SWITCHES = frozenset(
     "--recurse-submodules --no-recurse-submodules --recursive --also-filter-submodules --remote-submodules "
     "--no-remote-submodules --sparse --no-sparse -4 --ipv4 -6 --ipv6".split()
 )
-# The values uv takes for the settings above that take a fixed kind of value: a value outside it makes uv exit 2 on
-# the command that reads it (or, for a concurrency limit past the largest permit count, crash), so such a line is
-# refused, on a uv command only (pip doesn't read UV_ variables). Each rule is (pattern, what uv takes, largest number
-# or None). Checked against uv 0.13.7's parsers: a
+# The values uv takes for the settings above that take a fixed kind of value: a value outside it makes uv exit 1 or 2
+# (1 for UV_PYTHON_DOWNLOADS) on the command that reads it (or, for a concurrency limit past the largest permit count,
+# crash), so such a line is refused, on a uv command only (pip doesn't read UV_ variables). Each rule is (pattern,
+# what uv takes, largest number or None). Checked against uv 0.13.7's parsers: a
 # "boolish" switch takes y, yes, t, true, on, 1 and their opposites, in any capitals; a link mode is one of four
 # lowercase words; UV_PYTHON_DOWNLOADS takes those words and 1 or 0 in any capitals; numbers take an optional "+"
 # (a leading zero is fine), the timeout is a u64, the retries a u32, and a concurrency limit is at most 2**61 - 1.
@@ -2696,6 +2718,15 @@ _UV_VALUES: dict[str, tuple[str, str, int | None]] = {
 }
 # Read by uv's `uv pip` commands only (they are flags of those subcommands), so `uv sync` doesn't exit on a bad value.
 _UV_PIP_ONLY = frozenset(("UV_SYSTEM_PYTHON", "UV_BREAK_SYSTEM_PACKAGES"))
+# Settings uv reads only as the default of a flag (clap's `env`): with that flag on the command uv never parses the
+# setting, so a value it refuses doesn't matter (uv 0.13.1). The other settings of _UV_VALUES are read through uv's
+# environment options, which parse the value whatever the flags (`--no-cache` doesn't save a bad UV_NO_CACHE).
+_UV_FLAG_SETTINGS = {
+    "UV_SYSTEM_PYTHON": "--system",
+    "UV_LINK_MODE": "--link-mode",
+    "UV_COMPILE_BYTECODE": "--compile-bytecode",
+    "UV_BREAK_SYSTEM_PACKAGES": "--break-system-packages",
+}
 # uv reads its number settings as unset when empty (parse_integer_environment_variable); its switches refuse "".
 _UV_EMPTY_UNSET = frozenset(
     ("UV_HTTP_TIMEOUT", "UV_HTTP_RETRIES", "UV_CONCURRENT_DOWNLOADS", "UV_CONCURRENT_BUILDS", "UV_CONCURRENT_INSTALLS")
@@ -2965,7 +2996,7 @@ def _installer_setting(name: str) -> bool:
 
 
 def _uv_value_problem(name: str, value: str | None) -> str | None:
-    """Why a value of a UV_ setting makes uv exit 2, as a message naming the setting, the value and the values uv
+    """Why a value of a UV_ setting makes uv exit (1 or 2), as a message naming the setting, the value and the values uv
     takes; None when the value is one uv takes, when the setting has no rule, or when the value isn't known."""
     rule = _UV_VALUES.get(name)
     if rule is None or value is None or (value == "" and name in _UV_EMPTY_UNSET):
@@ -2981,8 +3012,13 @@ def _uv_value_problem(name: str, value: str | None) -> str | None:
 
 
 def _uv_reads(name: str, install: _Install) -> bool:
-    """Whether the uv command of `install` reads the UV_ setting `name` (pip reads none of them)."""
-    return install.uv and not (install.sync and name in _UV_PIP_ONLY)
+    """Whether the uv command of `install` reads the UV_ setting `name` (pip reads none of them): not when the
+    command gives the flag the setting is the default of (_UV_FLAG_SETTINGS)."""
+    return (
+        install.uv
+        and not (install.sync and name in _UV_PIP_ONLY)
+        and _UV_FLAG_SETTINGS.get(name) not in install.uv_flags
+    )
 
 
 @dataclass
@@ -3058,6 +3094,8 @@ class _Install:
     no_python_downloads: bool = False  # `uv sync --no-python-downloads`, which stops uv fetching a Python a pin names
     uv_flags: tuple[str, ...] = ()  # the _UV_FLAGS read after `install` or `sync`, by canonical name, in order
     uv_env: frozenset[str] = frozenset()  # the UV_ settings this RUN sets, for _uv_env_problem
+    # The UV_ settings of _UV_VALUES this RUN sets (or unsets) for it, whose ENV or ARG value it then doesn't read.
+    uv_run: frozenset[str] = frozenset()
     # PYTHONPATH, PYTHONUSERBASE and PYTHONHOME as this RUN sets them (inline or exported): each one's entries as
     # written, relative ones and empty ones (the working folder) included; None when the value isn't known. For
     # _python_path_problem, with the ENV and ARG ones.
@@ -3243,6 +3281,8 @@ class _RunReader:
         # bin put first on the PATH, ("unknown", why) for a folder wheelgap knows nothing about.
         self.path: tuple[str, str] | None = None
         self.ambiguous: dict[str, int] = {}  # names an ENV and then an ARG set, by the ARG's line
+        # The UV_ names an ENV or ARG put in the environment: a RUN's bare `NAME=value` changes what uv sees for them.
+        self.uv_names: set[str] = set()
         # Folders an ENV HOME or XDG_CONFIG_* makes pip read a config file from, besides _CONFIG_PARENTS.
         self.config_dirs: set[str] = set()
         self.system_before = 0  # how many of report.system_python come before the last install read
@@ -3349,7 +3389,43 @@ class _RunReader:
         cwd, cwd_error = workdir, workdir_error
         depth = 0  # inside if, for, while, until or { }
         risky_setting: str | None = None
-        risky_values: dict[str, str] = {}  # UV_ settings on this RUN whose values uv refuses, by name
+        # The UV_ settings of _UV_VALUES as this RUN leaves them for the commands after: exported ones (None: a value
+        # wheelgap can't tell), shell variables not exported, and unset ones. Each uv command is checked against
+        # these and its own `NAME=value` prefix, so a value only another command sees doesn't stop it.
+        run_values: dict[str, str | None] = {}
+        shell_values: dict[str, str | None] = {}
+        run_unset: set[str] = set()
+        allexport = False  # `set -a`: every variable set after it is exported
+        # `export NAME` with no value marks NAME exported, so a value set after it reaches uv too.
+        exported_names: set[str] = set()
+        # Names a `declare -u`, `-i`, `-l`... may have given an attribute that changes any value set after it (bash's
+        # `declare -i UV_LINK_MODE` makes `copy` 0): a value uv takes isn't credited for them, a refused one counts.
+        altered: set[str] = set()
+        value_problems: list[str] = []  # values uv refuses, on a uv command that reads them
+
+        def settle(name: str, value: str | None, exported: bool, conditional: str | None, sets: bool = True) -> None:
+            if name in altered and _uv_value_problem(name, value) is None:
+                value = None  # a value wheelgap can't tell
+            if conditional and _uv_value_problem(name, value) is None:
+                return  # it may not run: a value uv refuses counts, but one it takes replaces nothing
+            if value is None and _uv_value_problem(name, run_values.get(name, shell_values.get(name))) is not None:
+                return  # a value wheelgap can't tell may be the refused one passed on
+            if exported or allexport or name in exported_names or name in run_values or name in self.uv_names:
+                run_values[name] = value
+                run_unset.discard(name)
+                shell_values.pop(name, None)
+            else:
+                shell_values[name] = value
+                if sets and _uv_value_problem(name, value) is not None:
+                    # The base image may export the name (wheelgap doesn't know its ENV): a refused value counts.
+                    run_values[name] = value
+
+        def forget(name: str) -> None:
+            # `read NAME`, `for NAME in ...`, `printf -v NAME`: a value wheelgap can't tell, even in a branch (it may
+            # run), so a value uv takes before it no longer replaces a refused ENV one; a refused one stays.
+            if name in _UV_VALUES:
+                settle(name, None, False, None)
+
         uv_settings: set[str] = set()  # the UV_ settings this RUN sets (for any command: read as set for all)
         python_env: dict[str, list[str] | None] = {}  # PYTHONPATH and the others as this RUN sets them (all installs)
         uv_installs: list[_Install] = []  # the uv installs of this RUN, which read those settings
@@ -3370,6 +3446,12 @@ class _RunReader:
                 uv_settings.add(name)
             if _installer_setting(name):
                 risky_setting = name
+        # `${NAME:=value}` and `$((NAME=...))` may set NAME anywhere on the RUN, and wheelgap doesn't follow where: for
+        # each uv install, a value uv takes isn't credited, and a refused literal `${NAME:=value}` counts as exported.
+        expanded_uv: dict[str, str | None] = {name: None for name in expanded if name in _UV_VALUES}
+        for match in re.finditer(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?=([^}$`\"'\\]*)\}", rest):
+            if match.group(1) in _UV_VALUES and _uv_value_problem(match.group(1), match.group(2)) is not None:
+                expanded_uv[match.group(1)] = match.group(2)
         for index, command in enumerate(commands):
             words = list(command.words)
             assigns = list(command.assigns)
@@ -3403,6 +3485,13 @@ class _RunReader:
                     risky_setting += " may set any variable, PIP_ and UV_ ones too:" if not words[1].exact else ""
                 if len(words) > 1 and words[1].text.startswith("UV_"):
                     uv_settings.add(words[1].text)
+                if len(words) > 1 and words[1].exact and words[1].text in _UV_VALUES:
+                    # Each value in the list may be the one left set; any other (no `in`, a word wheelgap can't
+                    # read, `break`) isn't known.
+                    for word in words[3:] if len(words) > 2 and words[2].text == "in" else []:
+                        if word.exact and _uv_value_problem(words[1].text, word.text) is not None:
+                            settle(words[1].text, word.text, False, "a `for` value")
+                    forget(words[1].text)
                 depth += 1
                 continue
             if depth:
@@ -3418,6 +3507,7 @@ class _RunReader:
             elif negated:
                 conditional = "negated with `!`, so the RUN succeeds only when it fails"
             # Wrappers that run the rest as the command.
+            wrappers: list[str] = []
             while (
                 words
                 and words[0].exact
@@ -3433,6 +3523,7 @@ class _RunReader:
                 )
             ):
                 wrapper = words[0].text
+                wrappers.append(wrapper)
                 words = words[1:]
                 if wrapper == "command" and words and words[0].text in ("-v", "-V"):
                     words = [_Word("type")]
@@ -3446,10 +3537,44 @@ class _RunReader:
                 if wrapper in ("sudo", "env", "nice") and words and words[0].text.startswith("-"):
                     rest = " ".join(word.text for word in words)
                     words = [_Word(f"{wrapper} {rest}", exact=False)]
+            prefixed = len(assigns)  # `NAME=value command`: for that command alone
+            prefix: dict[str, str | None] = {}
+            builtin = bool(words) and words[0].exact and words[0].text in _SETTING_BUILTINS
+            # Before a POSIX special builtin (`:`, `eval`, `set`...) a NAME=value stays set in the shell: not in bash
+            # (outside --posix), and not after `command` or `builtin`, which drop that.
+            special_builtin = (
+                not bash and not wrappers and bool(words) and words[0].exact and words[0].text in _SPECIAL_BUILTINS
+            )
+            # Whether this command can change the shell's variables. `env`, `sudo`, `nice`, `nohup` and `exec` run a
+            # program, so `env NAME=value;` or `sudo export NAME=value` sets nothing; but `exec` with no command is a
+            # special builtin, and a NAME=value before it stays in the shell (not after `command` or `builtin`, which
+            # make it an ordinary one, or `builtin`, which dash doesn't have). dash has no `declare` or
+            # `typeset`, and `local` fails outside a function. Such a command's values can still be refused (it may
+            # be another shell than wheelgap thinks), but they replace nothing.
+            shell_wrapped = any(
+                w in ("sudo", "nice", "nohup", "env") or (w == "exec" and (words or i > 0))
+                for i, w in enumerate(wrappers)
+            )
+            changes = not shell_wrapped and not (
+                builtin and (words[0].text == "local" or (words[0].text in ("declare", "typeset") and not bash))
+            )
+            # A builtin's options: under POSIX sh (dash) `export -p NAME=value` and `readonly -p` only print, and any
+            # other option is an error, so the command sets nothing wheelgap can count on; in bash only the options
+            # that don't change a value (_PLAIN_SETTING_OPTIONS) are read, and any other one leaves the names with a
+            # value wheelgap can't tell from then on.
+            options = [w.text for w in words[1:] if re.fullmatch(r"[-+][A-Za-z]+", w.text)] if builtin else []
+            plain = bash and all(
+                o[0] == "-" and set(o[1:]) <= _PLAIN_SETTING_OPTIONS.get(words[0].text, set()) for o in options
+            )
+            changes = changes and (not options or plain)
+            settles = conditional or (None if changes else "a command that doesn't set the shell's variables")
             named: list[str] = []
-            if words and words[0].exact and words[0].text in _SETTING_BUILTINS:
+            if builtin:
                 found, named, unknown = _named_variables(words)
                 assigns += found
+                if options and not plain:
+                    altered.update(name for name, _ in found if name in _UV_VALUES)
+                    altered.update(name for name in named if name in _UV_VALUES)
                 if unknown is not None:
                     # `export $(cat .env | xargs)`, `export $X=value`: any name, PIP_ and UV_ settings among them.
                     risky_setting = f"`{words[0].text} {unknown}` may set any variable, PIP_ and UV_ ones too:"
@@ -3462,13 +3587,37 @@ class _RunReader:
                     uv_settings.add(name)
                 if _installer_setting(name):
                     risky_setting = name
-            for name, value in assigns:
+                if builtin and name in shell_values:  # `export NAME` of a shell variable set before
+                    settle(name, shell_values[name], True, settles)
+                if builtin and name in _UV_VALUES:  # even in a branch: it may run, and a refused value then counts
+                    exported_names.add(name)
+                if not builtin:  # `read NAME`, `printf -v NAME`, `mapfile NAME`
+                    forget(name)
+            # `NAME=value X=$(false)` alone exits with the substitution's status, which may stop an `&&` list (and the
+            # RUN) before the uv command: its values replace nothing.
+            substituted = not words and any(not v.exact and ("$(" in v.text or "`" in v.text) for _, v in assigns)
+            for position, (name, value) in enumerate(assigns):
                 if name.startswith("UV_"):
                     uv_settings.add(name)
                 if _installer_setting(name):
                     risky_setting = name
-                if (problem := _uv_value_problem(name, value.text if value.exact else None)) is not None:
-                    risky_values[name] = problem
+                if name in _UV_VALUES:
+                    given = value.text if value.exact else None
+                    if words and not builtin and not special_builtin and position < prefixed:
+                        if name in altered and _uv_value_problem(name, given) is None:
+                            given = None  # an attribute may change it
+                        prefix[name] = given
+                    else:
+                        # bash keeps a prefix before `export` only in POSIX mode: there it may not stay set.
+                        dropped = bash and position < prefixed
+                        kept = "a prefix bash drops after the command" if dropped and not settles else settles
+                        if substituted and not kept:
+                            kept = "an assignment whose command substitution may fail"
+                        # Before a special builtin, dash and ash keep the value as a shell variable, but bash (the
+                        # /bin/sh of Fedora, RHEL and Amazon Linux images) exports it: read as exported.
+                        settle(
+                            name, given, (builtin and position >= prefixed) or special_builtin, kept, not shell_wrapped
+                        )
                 if name == "UV_PROJECT_ENVIRONMENT":
                     project_environment = True
                 if name == "UV_PYTHON_DOWNLOADS" and (not value.exact or value.text.lower() not in _UV_DOWNLOADS_ON):
@@ -3479,6 +3628,28 @@ class _RunReader:
                     # Entries as written: Python reads a relative or empty one against the folder pip runs in.
                     known = value.exact and "$" not in value.text and python_env.get(name, []) is not None
                     python_env[name] = [*(python_env.get(name) or []), *value.text.split(":")] if known else None
+            if words and words[0].exact and words[0].text == "unset" and not settles:
+                operands = [word.text for word in words[1:]]
+                if all(word.exact for word in words[1:]) and not any(
+                    text.startswith("-") and "f" in text for text in operands
+                ):
+                    for name in operands:
+                        if name in _UV_VALUES:
+                            run_values.pop(name, None)
+                            shell_values.pop(name, None)
+                            exported_names.discard(name)
+                            run_unset.add(name)
+            if (
+                changes
+                and words
+                and words[0].exact
+                and words[0].text == "set"
+                and any(  # `set -$FLAGS` or `set $OPTS` may be `set -a` too
+                    not w.exact or re.fullmatch(r"-[A-Za-z]*a[A-Za-z]*", w.text) or w.text == "allexport"
+                    for w in itertools.takewhile(lambda w: w.text != "--", words[1:])
+                )
+            ):
+                allexport = True
             if first in ("exit", "return") and not command.nested and not command.subshell:
                 exited = first
             if first == "hash" and any(word.text.startswith("-p") for word in words[1:]):
@@ -3500,6 +3671,21 @@ class _RunReader:
             if isinstance(detail, _Install):
                 if detail.uv:
                     uv_installs.append(detail)
+                    sees = dict(run_values)
+                    for name, given in prefix.items():
+                        # A value wheelgap can't tell keeps a refused one: it may be that value passed on.
+                        if given is not None or _uv_value_problem(name, sees.get(name)) is None:
+                            sees[name] = given
+                    for name, refused in expanded_uv.items():  # a `${NAME:=…}` or `$((NAME=…))` may have set it
+                        if refused is not None or _uv_value_problem(name, sees.get(name)) is None:
+                            sees[name] = refused
+                    # Only a known value or an unset replaces the ENV's: an unknown one may pass a refused one on.
+                    detail.uv_run = frozenset(n for n, v in sees.items() if v is not None) | (run_unset - prefix.keys())
+                    value_problems += [
+                        problem
+                        for name, seen in sees.items()
+                        if _uv_reads(name, detail) and (problem := _uv_value_problem(name, seen)) is not None
+                    ]
                 if detail.sync and no_downloads:
                     detail.no_python_downloads = True
                 if detail.sync and project_environment:
@@ -3626,10 +3812,8 @@ class _RunReader:
                         "read a config file"
                     )
                     break
-        if problem := next(
-            (p for n, p in risky_values.items() if any(_uv_reads(n, install) for install in uv_installs)), None
-        ):
-            stop(problem)
+        if value_problems:
+            stop(value_problems[0])
         for install in uv_installs:
             install.uv_env = frozenset(uv_settings)
         for install in installs:
@@ -4805,6 +4989,16 @@ def _dockerfile_requirements(
     arg_values: dict[str, bool] = {}  # the names in env that an ARG set, and whether --build-arg gave the value
     bash = False  # SHELL ["/bin/bash", "-c"]: `&>` is a redirect, not `&`
     env_names: set[str] = set()  # the names an ENV set
+    # Values that follow from what BuildKit expands an ARG with no value to: "" when the base image doesn't set the
+    # name (the ARG never reaches the state's environment, dispatchArg in dockerfile2llb/convert.go, so the image's
+    # value would stay), so `ENV UV_NO_CACHE=$MODE` after `ARG MODE` may be "", and so may `ENV M2=$MODE`. In a stage
+    # built FROM another one, a parent's ARG is "" in the first reading and keeps the parent's value in the second
+    # (see the stage boundary below). A UV_ value is refused if uv refuses it under either reading, but a reading is
+    # never taken as the value: the image may set the name.
+    assumed: tuple[dict[str, str], dict[str, str]] = ({}, {})
+    valued: set[str] = set()  # names an ENV, or an ARG of this stage, gave a value, known or not
+    stage_args: set[str] = set()  # names an ARG of this stage gave a value
+    carried: set[str] = set()  # a parent stage's ARGs, which an `ARG NAME` with no value leaves as they were
     global_defaults = global_args.defaults if not global_args.unreadable else {}
 
     installs_read: list[tuple[int, int]] = []  # (line, how many InputsReport.scripts come before it) per install read
@@ -5080,7 +5274,9 @@ def _dockerfile_requirements(
             raise DockerfileError(reader.config_error)
         if install.uv and reader.uv_config_error:
             raise DockerfileError(reader.uv_config_error)
-        if error := next((e for n, e in uv_value_errors.items() if _uv_reads(n, install)), None):
+        if error := next(
+            (e for n, e in uv_value_errors.items() if _uv_reads(n, install) and n not in install.uv_run), None
+        ):
             raise DockerfileError(error)
         settings = uv_settings | dict.fromkeys(install.uv_env, "on this RUN")
         if install.uv and (problem := _uv_env_problem(install.uv_flags, settings)):
@@ -5319,7 +5515,19 @@ def _dockerfile_requirements(
             # A new stage of the chain, built FROM the one just read. Its files, WORKDIR, ENV and SHELL are the
             # parent's. Whether the parent's ARGs are still set depends on the BuildKit version (newer ones carry
             # them over: `ds.buildArgs = append(ds.buildArgs, ds.base.buildArgs...)` in dockerfile2llb/convert.go),
-            # so their values are forgotten: an install that needs one is an error, not a guess.
+            # so their values are forgotten: an install that needs one is an error, not a guess. A UV_ value made
+            # from one is refused if uv refuses it either as "" or as the parent's value.
+            parent_args = stage_args - env_names
+            for name in parent_args:
+                value = env.get(name, assumed[1].get(name))
+                assumed[0][name] = ""
+                if value is None:
+                    assumed[1].pop(name, None)
+                else:
+                    assumed[1][name] = value
+            carried |= parent_args
+            valued -= parent_args
+            stage_args.clear()
             for name in arg_values:
                 env.pop(name, None)
             if "UV_PYTHON_DOWNLOADS" in arg_values:
@@ -5395,10 +5603,13 @@ def _dockerfile_requirements(
             if re.search(r"(?<![A-Za-z0-9_])BASH_ENV(?![A-Za-z0-9_])", args):
                 bash_env = number
             before = dict(env)  # an ENV's values are expanded with the values before it
+            assumed_before = tuple(dict(world) for world in assumed)
             pairs = _env_pairs(keyword, args, build_args or {}, global_defaults)
             if pairs is None:
                 # Not split into names with certainty: any name may have changed, and a setting may be among them.
                 env.clear()
+                for world in assumed:
+                    world.clear()
                 if re.search(r"(?<![A-Za-z0-9_])(?:PIP|UV)_", args):
                     run_error = f"line {number}: an {keyword} setting PIP_ or UV_ variables changes what pip installs"
                 elif _key_has_variable(keyword, args):
@@ -5421,6 +5632,16 @@ def _dockerfile_requirements(
                 arg_values.pop(name, None)
                 if keyword == "ARG" and value is not None:
                     arg_values[name] = name in (build_args or {})
+                if unset and name not in env and name not in valued and name not in carried:
+                    for world in assumed:
+                        world[name] = ""
+                if not unset:
+                    valued.add(name)
+                    carried.discard(name)
+                    if keyword == "ARG":
+                        stage_args.add(name)
+                    for world in assumed:
+                        world.pop(name, None)
                 if unset:
                     # An ARG with no default and no --build-arg isn't in the RUN's environment (dispatchArg).
                     if _installer_setting(name):
@@ -5449,6 +5670,17 @@ def _dockerfile_requirements(
                     env.pop(name, None)
                 else:
                     env[name] = value
+                # A value written with a variable (`ENV UV_NO_CACHE=$MODE`, `ARG M2=${MODE}`), as each reading of
+                # `assumed` expands it. An ARG's legacy-looking `ARG A B=…` form isn't split here.
+                written = (
+                    _written_value(args, name)
+                    if own_value is None and (keyword == "ENV" or "=" in args.split(None, 1)[0])
+                    else None
+                )
+                if written is not None:
+                    for world, world_before in zip(assumed, assumed_before, strict=True):
+                        if "$" not in (reading := _expand_known(written, {**world_before, **before})):
+                            world[name] = reading
                 if name == "UV_PYTHON_DOWNLOADS":
                     downloads = value
                     if downloads is None and keyword == "ENV" and name not in reader.ambiguous:
@@ -5529,7 +5761,12 @@ def _dockerfile_requirements(
                     if keyword == "ENV" and seen is None and (written := _written_value(args, name)) is not None:
                         expanded = _expand_known(written, before)
                         seen = None if "$" in expanded else expanded
-                    if (problem := _uv_value_problem(name, seen)) is not None:
+                    # A value made from an ARG with no value is also checked under each reading of `assumed`, but
+                    # only to refuse it: the base image may set that name (BuildKit then expands the image's value),
+                    # so a reading never counts as known and never replaces a refused value.
+                    readings = [seen] if seen is not None else [world.get(name) for world in assumed]
+                    problems = (_uv_value_problem(name, reading) for reading in readings)
+                    if (problem := next((p for p in problems if p is not None), None)) is not None:
                         uv_value_errors[name] = f"line {number}: {keyword} {problem}"
                     elif seen is not None and name not in reader.ambiguous:
                         uv_value_errors.pop(name, None)  # a later value uv takes replaces the refused one
@@ -5548,6 +5785,7 @@ def _dockerfile_requirements(
                     "--dockerfile-inputs can't see into it"
                 )
             body = "\n".join(bodies.get(number, []))
+            reader.uv_names = set(uv_settings)
             for install in reader.read(
                 number, instruction, args, env, workdir, workdir_error, uv_system, arg_values, bash, body
             ):
