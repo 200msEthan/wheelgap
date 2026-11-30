@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `--dockerfile-inputs`: a `pip uninstall` or `uv pip uninstall` of `pip`, `setuptools` or `wheel` themselves (`RUN python -m pip uninstall -y pip`, a common hardening step in a final stage) is now read as harmless instead of refusing the whole Dockerfile: it removes the installer and changes no installed package. Uninstalling anything else, a requirements file (`-r`) or a name wheelgap can't read is still refused, since that changes the answer. (#876, thanks [@200msEthan](https://github.com/200msEthan))
+- `--from-log` on a uv log now checks the packages uv failed to build as uv installs them: uv ignores an sdist's `Requires-Python` upper bound, so a package whose only sdist leaves out the Python is `source`, with a "pip refuses" note (`pip_refuses` in `--json`), not `missing`. What pip failed to build in the same log keeps pip's rule, and a GitHub Actions or `docker build` log's line prefixes are read as before. (#877, thanks [@jay23606](https://github.com/jay23606))
 
 ## 0.15.0 (2026-11-30)
 
