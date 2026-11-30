@@ -175,6 +175,8 @@ until a pull request makes something worse, and then says how to fix it. That's 
 Renovate or Dependabot that drops a wheel the old version had, or a new package that would build from source:
 
 ```yaml
+# .github/workflows/wheelgap.yml
+name: wheelgap
 on: pull_request
 permissions:
   contents: read
@@ -220,6 +222,15 @@ On each run of a pull request:
   that comment, never posting another. When a later push fixes it, the comment is edited to say
   **Resolved.** When nothing got worse and there's no comment yet, nothing is posted.
 
+![The wheelgap comment on a pull request: a table listing pyyaml 6.0.3 as a new package that builds from source on Python 3.15 on linux-x86_64, linux-aarch64 and musl-aarch64, with the fix](images/ci-gate-comment.png)
+
+![The same comment after the pull request is fixed, edited in place to say Resolved.](images/ci-gate-comment-resolved.png)
+
+Screenshots come from [this pull request](https://github.com/YVTOMAZ/wheelgap-ci-gate-demo/pull/2) in a public demo
+repository, checked by wheelgap 0.15.0 with `-p 3.15 -t linux-x86_64,linux-aarch64,musl-aarch64`. Its first commit
+pins `pyyaml==6.0.3` in `pyproject.toml`, so the fix names that edit. The example below is a lockfile with no `pyproject.toml` beside it,
+so its fix says to relax the pin wherever the project requires it.
+
 For a pull request that adds `pyyaml==6.0.3` to a `uv.lock`, checked on Python 3.15 (from
 `tests/fixtures/actioncompare` in this repository, with made-up commits), the comment reads:
 
@@ -234,7 +245,9 @@ For a pull request that adds `pyyaml==6.0.3` to a `uv.lock`, checked on Python 3
 >
 > How to fix:
 >
-> - `In action-compare-test, run uv lock --upgrade-package pyyaml, then uv sync: uv moves each to the newest release your constraints allow, so check that it's at least pyyaml==6.0.4, then run wheelgap again.`
+> - Relax `pyyaml==6.0.3` where the project requires it, so it allows `pyyaml==6.0.4`; then, in `action-compare-test`,
+>   run `uv lock --upgrade-package pyyaml --refresh-package app`, then `uv sync`: uv moves each to the newest release
+>   your constraints allow, so check that it's at least `pyyaml==6.0.4`, then run wheelgap again.
 > - wheelgap doesn't resolve dependencies: the rest of them must allow these releases.
 > - Gap wheels are unofficial: built by wheelgap from the PyPI sdist, not by the package's maintainers ([how to use them](recipes.md#installing-from-the-gap-wheel-index)).
 
