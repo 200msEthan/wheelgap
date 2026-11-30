@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `--from-log` on a uv log now checks the packages uv failed to build as uv installs them: uv ignores an sdist's `Requires-Python` upper bound, so a package whose only sdist leaves out the Python is `source`, with a "pip refuses" note (`pip_refuses` in `--json`), not `missing`. What pip failed to build in the same log keeps pip's rule, and a GitHub Actions or `docker build` log's line prefixes are read as before. (#877, thanks [@jay23606](https://github.com/jay23606))
+
 ## 0.15.0 (2026-11-30)
 
 **Answers match what your installer does on more of the files real projects have.** A `uv.lock` check applies the uv settings and sources `uv sync` applies; Poetry, pdm and requirements files are read the way Poetry, pdm and pip install them in many more cases; and `--dockerfile-inputs` reads `RUN uv sync --locked`, and refuses the lines uv itself exits on (a flag given twice, a `UV_*` value uv rejects) or that could switch the index unseen (a setting named through a variable, a `COPY` of a pip shim, a `.pth` file or `sitecustomize.py`).
