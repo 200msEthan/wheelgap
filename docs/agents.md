@@ -1,8 +1,41 @@
 # AI coding agents
 
-There are three ways to give a coding agent wheelgap: the `check-wheels` skill, a Cursor rule, or the
+There are four ways to give a coding agent wheelgap: a few lines in your project's
+[`AGENTS.md`](#for-your-projects-agentsmd), the `check-wheels` skill, a Cursor rule, or the
 [MCP server](mcp.md). For an agent or script that runs the command line itself, the
 [agent recipe](recipes.md#using-wheelgap-from-an-agent-or-script) covers the exit codes and reading `--json`.
+
+## For your project's AGENTS.md
+
+Most coding agents (Codex, GitHub Copilot's coding agent, Cursor, Jules, Amp, and Claude Code through a
+`CLAUDE.md` that points to it) read an `AGENTS.md` in the project they work on. Paste this block into yours:
+it reaches all of them, with nothing to install but [uv](https://docs.astral.sh/uv/).
+
+```markdown
+## Python dependencies: check wheels with wheelgap
+
+Before you add or upgrade a dependency, change the Python version, or change a Dockerfile's base image:
+
+- Run `uvx wheelgap@latest --json`. It takes the Python and platforms from `[tool.wheelgap]` in
+  `pyproject.toml`. For a Docker image, run `uvx wheelgap@latest --dockerfile Dockerfile --json`.
+- Read the exit code (0 no gaps, 1 gaps, 2 bad input) and the JSON: `summary.with_gaps`, and each package's
+  `results`. `unknown` means a lookup failed: never report it as fine.
+- With gaps, run again with `--fix --json` and prefer the official upgrade it names (`kind: upgrade`).
+  `gap_wheel` fixes are unofficial builds: ask before adding their index.
+```
+
+The block takes the targets from the project's [`[tool.wheelgap]`](configuration.md) table, so the agent
+never has to guess `-p` and `-t`. Set it to what you ship, for example:
+
+```toml
+[tool.wheelgap]
+python = ["3.13"]
+targets = ["linux-x86_64", "linux-aarch64"]
+```
+
+No table yet? `uvx wheelgap@latest --suggest-targets` reads your CI and Dockerfiles and suggests one. Without
+the table, change the block's command to pass `-p` and `-t` itself, as in
+`uvx wheelgap@latest -p 3.13 -t linux-x86_64,linux-aarch64 --json`.
 
 ## The check-wheels skill
 
