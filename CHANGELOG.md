@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `wheelgap diff` with a `REF:PATH` new side (`wheelgap diff main:uv.lock feature:uv.lock`) now takes that side's Python from the `[tool.wheelgap] python` or `.python-version` committed at its ref, as the old side already did, instead of from the working tree, so a Python bump on the new branch is caught. An uncommitted Python setting now applies only when neither ref names a Python; targets and the other `[tool.wheelgap]` settings still come from the working tree, but an invalid `[tool.wheelgap]` value at the new ref now stops the check with an error naming `REF:pyproject.toml` (#911, thanks [@MentalOfCrow](https://github.com/MentalOfCrow))
 - MCP clients can now offer three prompts for checking a project, explaining an install failure and checking a Python upgrade. (#913, thanks [@AdityaSreevatsaK](https://github.com/AdityaSreevatsaK))
 
 ## 0.16.0 (2026-12-01)
