@@ -14,12 +14,15 @@ it reaches all of them, with nothing to install but [uv](https://docs.astral.sh/
 ```markdown
 ## Python dependencies: check wheels with wheelgap
 
-Before you add or upgrade a dependency, change the Python version, or change a Dockerfile's base image:
+When you add or upgrade a dependency, change the Python version, or change a Dockerfile's base image:
 
-- Run `uvx wheelgap@latest --json`. It takes the Python and platforms from `[tool.wheelgap]` in
-  `pyproject.toml`. For a Docker image, run `uvx wheelgap@latest --dockerfile Dockerfile --json`.
+- Run `uvx wheelgap@latest --json` before the change and again after it (once the lockfile is updated), and
+  compare. It takes the Python and platforms from `[tool.wheelgap]` in `pyproject.toml`; if there is no such
+  table, ask which Python and platforms to check rather than running without them.
+- When the Python version changes, pass the new one with `-p` (and update `python` in `[tool.wheelgap]`).
+- For a Docker image, run `uvx wheelgap@latest --dockerfile PATH/TO/Dockerfile --json`.
 - Read the exit code (0 no gaps, 1 gaps, 2 bad input) and the JSON: `summary.with_gaps`, and each package's
-  `results`. `unknown` means a lookup failed: never report it as fine.
+  `results`. `unknown` means it couldn't be checked: never report it as fine.
 - With gaps, run again with `--fix --json` and prefer the official upgrade it names (`kind: upgrade`).
   `gap_wheel` fixes are unofficial builds: ask before adding their index.
 ```
