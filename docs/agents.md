@@ -20,9 +20,13 @@ When you add or upgrade a dependency, change the Python version, or change a Doc
   compare. It takes the Python and platforms from `[tool.wheelgap]` in `pyproject.toml`; if there is no such
   table, ask which Python and platforms to check rather than running without them.
 - When the Python version changes, pass the new one with `-p` (and update `python` in `[tool.wheelgap]`).
-- For a Docker image, run `uvx wheelgap@latest --dockerfile PATH/TO/Dockerfile --json`.
-- Read the exit code (0 no gaps, 1 gaps, 2 bad input) and the JSON: `summary.with_gaps`, and each package's
-  `results`. `unknown` means it couldn't be checked: never report it as fine.
+- For a Docker image, run `uvx wheelgap@latest --dockerfile PATH/TO/Dockerfile --dockerfile-inputs --json`, so it
+  checks what the image installs. If it can't read the image, pass `-p` and `-t` too. With
+  `summary.complete: false`, say the answer may miss what a `RUN` line installs.
+- Don't trust the exit code alone (0 nothing fails the project's settings, 1 something does, 2 bad input): read
+  `summary.with_gaps`, which counts every gap, and each package's `results`. `unknown` means it couldn't be
+  checked: never report it as fine. Pass on any `wheelgap: note:` lines from stderr: they say what the answer
+  doesn't cover.
 - With gaps, run again with `--fix --json` and prefer the official upgrade it names (`kind: upgrade`).
   `gap_wheel` fixes are unofficial builds: ask before adding their index.
 ```
