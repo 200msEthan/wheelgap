@@ -2,25 +2,30 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import gzip
 import hashlib
 import http.client
+import io
 import json
 import math
 import os
 import posixpath
+import re
 import socket
 import ssl
 import string
 import tarfile
 import threading
 import time
+import tokenize
 import tomllib
 import unicodedata
 import urllib.error
 import urllib.request
+import warnings
 import zlib
 from collections.abc import Callable, Iterator
 from concurrent.futures import as_completed
@@ -492,6 +497,82 @@ SDIST_MAX_UNPACKED = 512 * 1024 * 1024  # of tar unpacked from them
 SDIST_MAX_HEADER = 64 * 1024  # one pax or GNU long-name header, which tarfile reads whole into memory
 SDIST_MAX_HEADERS = 4 * 1024 * 1024  # all of them in one sdist (global pax headers pile up)
 PYPROJECT_MAX_BYTES = 1024 * 1024
+SETUP_PY_MAX_BYTES = 1024 * 1024
+# Compiled-language source/header suffixes and build manifests whose presence anywhere in an sdist rules out
+# claiming "no compiled-language files in the sdist" (extensions checked case-insensitively on the basename).
+_COMPILED_SUFFIXES = frozenset(
+    {
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".h",
+        ".hh",
+        ".hpp",
+        ".hxx",
+        ".pyx",
+        ".pxd",
+        ".pxi",
+        ".rs",
+        ".f",
+        ".f90",
+        ".go",
+        ".cu",
+        ".m",
+        ".mm",
+        ".s",
+        ".asm",
+        ".i",
+        ".swg",
+        ".c++",
+        ".f77",
+        ".f95",
+        ".f03",
+        ".f08",
+        ".for",
+        ".ftn",
+        ".pyf",
+        ".cuh",
+        ".sip",
+        ".src",
+        ".zig",
+        ".nim",
+        ".d",
+        # Prebuilt binaries: something compiled them, and the build may use them.
+        ".so",
+        ".pyd",
+        ".dll",
+        ".dylib",
+        ".a",
+        ".lib",
+        ".o",
+        ".obj",
+    }
+)
+# A source template (`.c.in`) is compiled once filled in; a bundled archive may hold anything.
+_TEMPLATE_SUFFIXES = frozenset({".in", ".tp", ".tmpl", ".template"})
+_ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar", ".zip", ".whl", ".egg")
+# setup.cfg settings that run commands or build extensions (setuptools reads cmdclass and setup_requires there).
+# (`attr:` may import the package, and `command_packages` adds commands.)
+_SETUP_CFG_BUILD = re.compile(r"cmdclass|setup_requires|ext_modules|libraries|attr:|command_packages", re.IGNORECASE)
+_VERSIONED_SO = re.compile(r"\.so(\.\d+)+$")  # libfoo.so.1
+_AST_LOCK = threading.Lock()  # warnings.catch_warnings isn't thread-safe, and lookups run in threads
+_BUILD_MANIFESTS = frozenset({"cargo.toml", "cmakelists.txt", "meson.build", "binding.gyp"})
+_SETUP_COMPILED = re.compile(
+    r"ext_modules|ext-modules|\bExtension\b|add_extension|cffi_modules|rust_extensions|mypycify|cythonize|build_ext"
+)
+# A setup.py that imports anything but these, or runs code it builds or finds, may compile in a module wheelgap
+# doesn't read (`from setup_impl import run`), so the sdist pass is unsure of it.
+_SETUP_IMPORTS = frozenset(
+    {"__future__", "setuptools", "distutils", "os", "sys", "io", "re", "codecs", "pathlib", "glob", "json", "warnings"}
+)
+_SETUP_DYNAMIC = re.compile(
+    r"\bexec\w*|\beval\b|__import__|\brunpy\b|\bimportlib\b|\bsubprocess\b|\bsystem\b|popen|spawn|ccompiler"
+    r"|new_compiler|run_setup|build_clib|cmdclass|setup_requires"
+)
+# Build hooks Hatch and PDM run from the sdist's root, and hatch.toml's build hooks, which may compile.
+_ROOT_HOOKS = frozenset({"hatch_build.py", "pdm_build.py", "hatch.toml"})
+_sdist_pure: ContextVar[list[bool | None] | None] = ContextVar("_sdist_pure", default=None)
 _HEADER_TYPES = (tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK, tarfile.XHDTYPE, tarfile.XGLTYPE, b"X")
 _MEMBER_TYPES = (
     *(tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.CONTTYPE, tarfile.DIRTYPE),
@@ -626,6 +707,8 @@ def _root_pyproject(stream: _Limited) -> bytes | None:
     kept = 0
     has_link = non_ascii = tilde = False
     found: bytes | None = None
+    compiled = setup_uncertain = False
+    setup_data: bytes | None = None
     with tarfile.open(fileobj=stream, mode="r|", tarinfo=_TarInfo, encoding="utf-8") as tar:  # type: ignore[call-overload]
         while (member := tar.next()) is not None:
             tar.members.clear()  # stream mode keeps every header otherwise
@@ -645,6 +728,8 @@ def _root_pyproject(stream: _Limited) -> bytes | None:
                 raise SdistRefused("a name Windows reads as another")
             if len(parts) == 1 and "~" in parts[0] and parts[0].lower().endswith(".tom"):
                 raise SdistRefused("a short name Windows may read as pyproject.toml")
+            if len(parts) == 1 and "~" in parts[0] and parts[0].lower().endswith(".py"):
+                setup_uncertain = True
             if len(parts) == 1 and not parts[0].isascii():
                 raise SdistRefused("a non-ASCII name next to pyproject.toml")
             if not parts and not member.isdir():
@@ -688,6 +773,40 @@ def _root_pyproject(stream: _Limited) -> bytes | None:
                 raise SdistRefused("too many members")
             if has_link and (non_ascii or tilde):
                 raise SdistRefused("links with non-ASCII names or a `~`")
+            if not member.isdir() and parts:
+                leaf = lowered[-1]
+                stem, suffix = posixpath.splitext(leaf)
+                if suffix in _TEMPLATE_SUFFIXES:
+                    suffix = posixpath.splitext(stem)[1]
+                if leaf in _BUILD_MANIFESTS or suffix in _COMPILED_SUFFIXES or _VERSIONED_SO.search(leaf):
+                    compiled = True
+                if (len(parts) == 1 and leaf in _ROOT_HOOKS) or leaf.endswith(_ARCHIVE_SUFFIXES):
+                    setup_uncertain = True
+                if path == "setup.cfg":
+                    if (
+                        member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
+                        or rest != "setup.cfg"
+                        or member.size > SETUP_PY_MAX_BYTES
+                    ):
+                        setup_uncertain = True
+                    else:
+                        f = tar.extractfile(member)
+                        if _SETUP_CFG_BUILD.search((f.read() if f else b"").decode("utf-8", "replace")):
+                            setup_uncertain = True
+                if path == "setup.py":
+                    if (
+                        member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
+                        or rest != "setup.py"
+                        or member.size > SETUP_PY_MAX_BYTES
+                    ):
+                        setup_uncertain = True
+                    else:
+                        f = tar.extractfile(member)
+                        data = f.read() if f else b""
+                        if setup_data is not None and data != setup_data:
+                            setup_uncertain = True
+                        else:
+                            setup_data = data
             if path != "pyproject.toml":
                 continue
             if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or rest != "pyproject.toml":
@@ -699,14 +818,57 @@ def _root_pyproject(stream: _Limited) -> bytes | None:
             if found is not None and data != found:
                 raise SdistRefused("two different pyproject.toml")
             found = data
+    if compiled:
+        pure: bool | None = False
+    elif top is None or setup_uncertain:
+        pure = None
+    elif setup_data is None:
+        pure = True
+    else:
+        try:
+            # setuptools reads setup.py with its coding line (tokenize.open): only UTF-8 is read here.
+            encoding, _ = tokenize.detect_encoding(io.BytesIO(setup_data).readline)
+            pure = _setup_py_pure(setup_data.decode("utf-8-sig")) if encoding in ("utf-8", "utf-8-sig") else None
+        except (SyntaxError, UnicodeDecodeError):
+            pure = None
+    if (box := _sdist_pure.get()) is not None:
+        box.append(pure)
     return found
 
 
-def fetch_sdist_pyproject(
+def _setup_py_pure(text: str) -> bool | None:
+    """False when setup.py builds an extension, None when it may do so somewhere wheelgap doesn't read (a module it
+    imports, a command class, a process it starts), else True. The text is parsed, never run."""
+    if _SETUP_COMPILED.search(text):
+        return False
+    if _SETUP_DYNAMIC.search(text):
+        return None
+    try:
+        with _AST_LOCK, warnings.catch_warnings(action="ignore"):  # no SyntaxWarning for '\d' on stderr
+            tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            return None  # a command class (a build_py subclass) may run anything
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                return None  # a module of its own
+            names = [node.module or ""]
+        else:
+            continue
+        if any(name.split(".")[0] not in _SETUP_IMPORTS for name in names):
+            return None
+    return True
+
+
+def fetch_sdist_inspect(
     url: str, sha256: str | None = None, deadline: float | None = None, timeout: float = 10.0
-) -> tuple[dict | None, bool]:
-    """(the parsed pyproject.toml at the root of the .tar.gz sdist at `url`, as pip reads it, or None if it has none;
-    whether the download matched `sha256`, so the answer can be cached).
+) -> tuple[dict | None, bool | None, bool]:
+    """(parsed pyproject.toml at the root of the .tar.gz sdist or None, whether a clean tar pass saw no compiled-
+    language files or extension-building `setup.py` or None if uncertain, whether the download matched `sha256`).
 
     The whole sdist is streamed in memory, never to disk, and hashed to the end before any answer counts. Raises
     SdistRefused for no answer (see _root_pyproject, and the SDIST_MAX_* caps), SdistHashMismatch,
@@ -720,7 +882,7 @@ def fetch_sdist_pyproject(
     if deadline is not None:
         timeout = max(0.1, min(timeout, deadline - _clock()))
 
-    def read(resp) -> tuple[bytes | None, bool]:
+    def read(resp) -> tuple[tuple[bytes | None, bool | None], bool]:
         headers = getattr(resp, "headers", None)
         declared = headers.get("Content-Length", "") if headers is not None else ""
         if declared.isdigit() and int(declared) > SDIST_MAX_BYTES:
@@ -729,20 +891,25 @@ def fetch_sdist_pyproject(
         digest = hashlib.sha256()
         packed = _Limited(resp, SDIST_MAX_BYTES, deadline, digest)
         refused: SdistRefused | None = None
-        found = None
+        inspected: tuple[bytes | None, bool | None] = (None, None)
+        pure_box: list[bool | None] = []
+        token = _sdist_pure.set(pure_box)
         try:
             with gzip.GzipFile(fileobj=packed, mode="rb") as unpacked:  # type: ignore[call-overload]
-                found = _root_pyproject(_Limited(unpacked, SDIST_MAX_UNPACKED, deadline))
+                raw = _root_pyproject(_Limited(unpacked, SDIST_MAX_UNPACKED, deadline))
+                inspected = (raw, pure_box[0] if pure_box else None)
         except SdistRefused as e:
             refused = e
         except (tarfile.TarError, gzip.BadGzipFile, zlib.error) as e:
             refused = SdistRefused(f"not a .tar.gz ({type(e).__name__})")
         except (RecursionError, MemoryError) as e:  # headers nested too deep, or too much of them
             refused = SdistRefused(type(e).__name__)
+        finally:
+            _sdist_pure.reset(token)
         if sha256 is None:  # nothing to check the bytes against: an answer, but not one to keep
             if refused is not None:
                 raise refused
-            return found, False
+            return inspected, False
         while packed.read(1 << 16):  # the rest of the file, for the hash (SdistRefused past the cap: unverified)
             pass
         if digest.hexdigest() != sha256.lower():
@@ -750,16 +917,28 @@ def fetch_sdist_pyproject(
         if refused is not None:
             refused.verified = True
             raise refused
-        return found, True
+        return inspected, True
 
     with _deadline_watch(deadline):
-        raw, verified = _request(req, timeout, 1, read)
+        (raw, pure), verified = _request(req, timeout, 1, read)
     if raw is None:
-        return None, verified
+        return None, pure, verified
     try:  # as pip reads it: UTF-8 text with universal newlines
-        return tomllib.loads(raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")), verified
+        return tomllib.loads(raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")), pure, verified
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
         raise SdistRefused(f"invalid pyproject.toml ({type(e).__name__})", verified) from None
+
+
+def fetch_sdist_pyproject(
+    url: str, sha256: str | None = None, deadline: float | None = None, timeout: float = 10.0
+) -> tuple[dict | None, bool]:
+    """(the parsed pyproject.toml at the root of the .tar.gz sdist at `url`, as pip reads it, or None if it has none;
+    whether the download matched `sha256`, so the answer can be cached).
+
+    See `fetch_sdist_inspect` for streaming caps, hash verification, and exceptions.
+    """
+    pyproject, _, verified = fetch_sdist_inspect(url, sha256, deadline, timeout)
+    return pyproject, verified
 
 
 SIMPLE_JSON = "application/vnd.pypi.simple.v1+json"

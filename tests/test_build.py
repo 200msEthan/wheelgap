@@ -662,18 +662,26 @@ def x_sdist(tmp_path, *members):
 
 
 def test_only_verified_answers_are_cached(tmp_path, fake_files):
-    data = x_sdist(tmp_path, member("x-1.0/README", b""))  # no pyproject.toml: that won't change
-    fake_files.files["x-1.0.tar.gz"] = data
+    compiled = x_sdist(tmp_path, member("x-1.0/x.c", b""))  # no pyproject.toml + compiled file: no answer
+    fake_files.files["x-1.0.tar.gz"] = compiled
     assert build.lookup(pkg(), LOCK, phase(), read_cache=True, write_cache=True) is None
     assert cache.load_build(PYPI, "x", "1.0", "") is None  # a lock's URL without a sha256: never cached
-    p = pkg(sha256=sha(data))
+    p = pkg(sha256=sha(compiled))
     assert build.lookup(p, LOCK, phase(), read_cache=True, write_cache=True) is None
-    assert cache.load_build(PYPI, "x", "1.0", sha(data)) == {"answer": None}
+    assert cache.load_build(PYPI, "x", "1.0", sha(compiled)) == {"answer": None}
     calls = len(fake_files.calls)
     assert build.lookup(p, LOCK, phase(), read_cache=True, write_cache=True) is None
     assert len(fake_files.calls) == calls  # from the cache
     assert build.lookup(p, LOCK, phase(), read_cache=False, write_cache=True) is None
     assert len(fake_files.calls) == calls + 1
+
+    pure = x_sdist(tmp_path, member("x-1.0/README", b""))  # no pyproject.toml, no compiled files: pure answer
+    fake_files.files["x-1.0.tar.gz"] = pure
+    assert build.lookup(pkg(), LOCK, phase(), read_cache=True, write_cache=True).no_compiled_files is True
+    assert cache.load_build(PYPI, "x", "1.0", "") is None  # unhashed still never cached
+    p_pure = pkg(sha256=sha(pure))
+    assert build.lookup(p_pure, LOCK, phase(), read_cache=True, write_cache=True).no_compiled_files is True
+    assert cache.load_build(PYPI, "x", "1.0", sha(pure))["answer"]["no_compiled_files"] is True
 
 
 def test_failures_are_not_cached(tmp_path, fake_files):
@@ -1524,3 +1532,304 @@ def test_fix_build_info_skips_the_sdists_of_gaps_an_upgrade_fixes(capsys, tmp_pa
     _, out, _ = run(capsys, *args, "--explain")
     assert "build needs: at least a Rust toolchain" in out
     assert fake_files.calls == ["https://files.example/laggard-1.0.tar.gz"]
+
+
+# Pure-Python sdists (#686)
+
+SETUPTOOLS = b'[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n'
+
+
+@pytest.mark.parametrize(
+    ("members", "expected"),
+    [
+        ([member("pkg-1.0/pyproject.toml", SETUPTOOLS), member("pkg-1.0/pkg/__init__.py", b"")], True),
+        ([member("pkg-1.0/pkg/__init__.py", b""), member("pkg-1.0/README.md", b"hi\n")], True),
+        ([member("pkg-1.0/setup.py", b'from setuptools import setup\nsetup(name="pkg")\n')], True),
+        ([member("pkg-1.0/pyproject.toml", SETUPTOOLS), member("pkg-1.0/pkg/ext.c", b"")], False),
+        ([member("pkg-1.0/pyproject.toml", SETUPTOOLS), member("pkg-1.0/pkg/fast.pyx", b"")], False),
+        ([member("pkg-1.0/pkg/defs.pxi", b"")], False),
+        ([member("pkg-1.0/pkg/mac.mm", b"")], False),
+        ([member("pkg-1.0/pkg/asm.S", b"")], False),
+        ([member("pkg-1.0/pkg/wrap.swg", b"")], False),
+        ([member("pkg-1.0/include/api.h", b"")], False),
+        ([member("pkg-1.0/Cargo.toml", b"[package]\n")], False),
+        ([member("pkg-1.0/CMakeLists.txt", b"cmake_minimum_required()\n")], False),
+        ([member("pkg-1.0/meson.build", b"project('x', 'c')\n")], False),
+        ([member("pkg-1.0/binding.gyp", b"{}\n")], False),
+        ([member("pkg-1.0/setup.py", b'setup(cffi_modules=["_build.py:ffi"])\n')], False),
+        ([member("pkg-1.0/setup.py", b"setup(ext_modules=[Extension('x', [])])\n")], False),
+        ([member("pkg-1.0/setup.py", b"setup(rust_extensions=[])\n")], False),
+        ([member("pkg-1.0/python3/src/_crcfunext.c", b""), member("pkg-1.0/setup.py", b"setup()\n")], False),
+        ([member("pkg-1.0/setup.py", b"\xff\xfe")], None),
+        ([member("pkg-1.0/target.py", b""), member("pkg-1.0/setup.py", kind=tarfile.SYMTYPE, link="target.py")], None),
+    ],
+)
+def test_fetch_sdist_inspect_compiled_files(tmp_path, fake_files, members, expected):
+    fake_files.files["pkg-1.0.tar.gz"] = sdist(tmp_path, *members)
+    _, pure, _ = pypi.fetch_sdist_inspect("https://files.example/pkg-1.0.tar.gz")
+    assert pure is expected
+
+
+def test_oversized_setup_py_returns_uncertain(tmp_path, fake_files, monkeypatch):
+    monkeypatch.setattr(pypi, "SETUP_PY_MAX_BYTES", 10)
+    fake_files.files["pkg-1.0.tar.gz"] = sdist(tmp_path, member("pkg-1.0/setup.py", b"x = 1\n" * 5))
+    _, pure, _ = pypi.fetch_sdist_inspect("https://files.example/pkg-1.0.tar.gz")
+    assert pure is None
+
+
+@pytest.mark.parametrize(
+    ("members", "expect_needs", "expect_pure", "expect_json_reqs"),
+    [
+        (
+            [member("nowheels-0.9/pyproject.toml", SETUPTOOLS), member("nowheels-0.9/pkg/__init__.py", b"")],
+            "  build needs: at least setuptools",
+            True,
+            ["setuptools"],
+        ),
+        (
+            [member("nowheels-0.9/pkg/__init__.py", b""), member("nowheels-0.9/setup.py", b"setup(name='x')\n")],
+            None,
+            True,
+            None,
+        ),
+        (
+            [
+                member(
+                    "nowheels-0.9/pyproject.toml",
+                    b'[build-system]\nrequires = ["flit-core"]\nbuild-backend = "flit_core.buildapi"\n',
+                ),
+                member("nowheels-0.9/pkg/__init__.py", b""),
+            ],
+            "  build needs: no compiler (flit-core)",
+            False,  # "no compiler (...)" already speaks for pure backends
+            ["flit-core"],
+        ),
+    ],
+)
+def test_explain_no_compiled_files_pure_sdists(
+    capsys, tmp_path, fake_files, members, expect_needs, expect_pure, expect_json_reqs
+):
+    data = sdist(tmp_path, *members, name="nowheels-0.9.tar.gz")
+    fake_files.files["nowheels-0.9.tar.gz"] = data
+    lock = uv_lock(tmp_path, sha256=sha(data))
+
+    _, plain, _ = run(capsys, lock, *TARGETS, "--explain")
+    assert "no compiled-language files in the sdist" not in plain
+
+    code, out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info")
+    assert code == 1  # `source` stays `source`
+    assert "nowheels 0.9 on linux-x86_64: ● source" in out
+    if expect_needs:
+        assert out.count(expect_needs) == 1
+    else:
+        assert "build needs:" not in out
+    assert out.count("  no compiled-language files in the sdist") == (1 if expect_pure else 0)
+
+    _, out_json, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info", "--json")
+    assert json.loads(out_json)["packages"][0]["build_requires"] == expect_json_reqs
+
+    # Cached answer round-trips with no further download.
+    fake_files.calls.clear()
+    _, cached_out, _ = run(capsys, lock, *TARGETS, "--explain", "--build-info")
+    assert fake_files.calls == []
+    assert cached_out == out
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        [member("nowheels-0.9/pyproject.toml", SETUPTOOLS), member("nowheels-0.9/src/mod.c", b"")],
+        [member("nowheels-0.9/pyproject.toml", SETUPTOOLS), member("nowheels-0.9/src/fast.pyx", b"")],
+        [member("nowheels-0.9/pyproject.toml", SETUPTOOLS), member("nowheels-0.9/Cargo.toml", b"")],
+        [
+            member("nowheels-0.9/pyproject.toml", SETUPTOOLS),
+            member("nowheels-0.9/setup.py", b'from setuptools import setup\nsetup(cffi_modules=["b.py:ffibuilder"])\n'),
+        ],
+        [
+            member("nowheels-0.9/pyproject.toml", SETUPTOOLS),
+            member("nowheels-0.9/python3/src/_crcfunext.c", b""),
+            member("nowheels-0.9/setup.py", b"try:\n  setup(ext_modules=[])\nexcept Exception:\n  setup()\n"),
+        ],
+        # setuptools' ext-modules table compiles with no setup.py and no source file wheelgap knows.
+        [
+            member(
+                "nowheels-0.9/pyproject.toml",
+                SETUPTOOLS + b'[tool.setuptools]\next-modules = [{name = "pkg._s", sources = ["pkg/_s.cc"]}]\n',
+            ),
+            member("nowheels-0.9/pkg/__init__.py", b""),
+        ],
+        [member("nowheels-0.9/pyproject.toml", SETUPTOOLS), member("nowheels-0.9/pkg/_s.c++", b"")],
+        [member("nowheels-0.9/pyproject.toml", SETUPTOOLS), member("nowheels-0.9/pkg/f.f95", b"")],
+        [
+            member("nowheels-0.9/pyproject.toml", SETUPTOOLS),
+            member("nowheels-0.9/setup.py", b"config.add_extension('f', sources=['f.txt'])\n"),
+        ],
+        # A setup.py that hands the build to a module of its own, or runs code, may compile anything.
+        [
+            member("nowheels-0.9/pyproject.toml", SETUPTOOLS),
+            member("nowheels-0.9/setup.py", b"from setup_impl import run\nrun()\n"),
+            member("nowheels-0.9/setup_impl.py", b"setup(**{'cffi_' + 'modules': ['b.py:ffi']})\n"),
+        ],
+        [
+            member("nowheels-0.9/pyproject.toml", SETUPTOOLS),
+            member("nowheels-0.9/setup.py", b"exec(open('build_it.py').read())\n"),
+        ],
+        # A Hatch build hook at the root, or hatch.toml's, may compile.
+        [member("nowheels-0.9/pyproject.toml", SETUPTOOLS), member("nowheels-0.9/hatch_build.py", b"")],
+        [member("nowheels-0.9/pyproject.toml", SETUPTOOLS), member("nowheels-0.9/hatch.toml", b"")],
+        # Command classes, from setup.cfg, pyproject.toml or setup.py, may run anything.
+        [
+            member("nowheels-0.9/pyproject.toml", SETUPTOOLS),
+            member("nowheels-0.9/setup.cfg", b"[options]\ncmdclass =\n    build_py = _build.build_py\n"),
+        ],
+        [
+            member(
+                "nowheels-0.9/pyproject.toml",
+                SETUPTOOLS + b'[tool.setuptools.cmdclass]\nbuild_py = "_build.build_py"\n',
+            ),
+        ],
+        [
+            member("nowheels-0.9/pyproject.toml", SETUPTOOLS),
+            member(
+                "nowheels-0.9/setup.py",
+                b"from setuptools import setup\nfrom setuptools.command.build_py import build_py\n"
+                b"class B(build_py):\n    def run(self):\n        self.make_file([], 'x', print, ())\n",
+            ),
+        ],
+        # An import on the same line as another still counts.
+        [
+            member("nowheels-0.9/pyproject.toml", SETUPTOOLS),
+            member("nowheels-0.9/setup.py", b"from setuptools import setup; from _build import kw\nsetup(**kw)\n"),
+        ],
+        # A source template, a prebuilt binary, a bundled archive.
+        [member("nowheels-0.9/pyproject.toml", SETUPTOOLS), member("nowheels-0.9/pkg/_speedups.c.in", b"")],
+        [member("nowheels-0.9/pyproject.toml", SETUPTOOLS), member("nowheels-0.9/pkg/_native.so", b"")],
+        [member("nowheels-0.9/pyproject.toml", SETUPTOOLS), member("nowheels-0.9/pkg/libs/libfoo.so.1", b"")],
+        # A version read by running the sdist's code.
+        [member("nowheels-0.9/pyproject.toml", SETUPTOOLS + b'[tool.hatch.version]\nsource = "code"\n')],
+        [
+            member("nowheels-0.9/pyproject.toml", SETUPTOOLS),
+            member("nowheels-0.9/setup.cfg", b"[metadata]\nversion = attr: pkg.__version__\n"),
+        ],
+        [member("nowheels-0.9/pyproject.toml", SETUPTOOLS), member("nowheels-0.9/vendor/libfoo-1.2.tar.gz", b"")],
+    ],
+)
+def test_explain_compiled_and_cffi_sdists_do_not_claim_pure(capsys, tmp_path, fake_files, members):
+    fake_files.files["nowheels-0.9.tar.gz"] = sdist(tmp_path, *members, name="nowheels-0.9.tar.gz")
+    _, out, _ = run(capsys, uv_lock(tmp_path), *TARGETS, "--explain", "--build-info", "--no-cache")
+    assert "  build needs: at least setuptools" in out
+    assert "no compiled-language files" not in out
+
+
+@pytest.mark.parametrize(
+    "pyproject",
+    [
+        # A build plugin that compiles (mypyc), with plain .py files only.
+        b'[build-system]\nrequires = ["hatchling", "hatch-mypyc"]\nbuild-backend = "hatchling.build"\n'
+        b"[tool.hatch.build.targets.wheel.hooks.mypyc]\n",
+        # A Hatch hook table with hatchling alone.
+        b'[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        b"[tool.hatch.build.hooks.custom]\n",
+        # A backend wheelgap doesn't know (sip generates C++ at build time).
+        b'[build-system]\nrequires = ["sip"]\nbuild-backend = "sipbuild.api"\n',
+    ],
+)
+def test_explain_build_plugins_and_hooks_do_not_claim_pure(capsys, tmp_path, fake_files, pyproject):
+    members = [member("nowheels-0.9/pyproject.toml", pyproject), member("nowheels-0.9/pkg/__init__.py", b"")]
+    fake_files.files["nowheels-0.9.tar.gz"] = sdist(tmp_path, *members, name="nowheels-0.9.tar.gz")
+    _, out, _ = run(capsys, uv_lock(tmp_path), *TARGETS, "--explain", "--build-info", "--no-cache")
+    assert "nowheels 0.9 on linux-x86_64: ● source" in out
+    assert "no compiled-language files" not in out
+
+
+@pytest.mark.parametrize(
+    ("setup_py", "expected"),
+    [
+        (b"import os, re\nfrom setuptools import setup, find_packages\nsetup(packages=find_packages())\n", True),
+        (b"import re\nVERSION = re.compile(r'x')\nsetup()\n", True),  # re.compile isn't a build
+        (b"from setuptools import Extension\n", False),
+        (b"from . import helpers\n", None),
+        (b"import numpy\n", None),
+        (b"import subprocess\nsubprocess.check_call(['make'])\n", None),
+        (b"try:\n    import numpy\nexcept ImportError:\n    pass\n", None),
+        (b"import os\nos.popen('make')\n", None),
+        (b"setup(\n", None),  # not Python: unsure
+        (b"# -*- coding: utf-7 -*-\nsetup()\n", None),  # setuptools would decode it otherwise
+        (b"\xef\xbb\xbffrom setuptools import setup\nsetup()\n", True),  # a UTF-8 BOM is fine
+        (b"from setuptools import setup\nsetup(name='x', long_description='Building one MANIFEST.in')\n", True),
+    ],
+)
+def test_setup_py_imports_decide_the_sdist_pass(tmp_path, fake_files, setup_py, expected):
+    fake_files.files["pkg-1.0.tar.gz"] = sdist(tmp_path, member("pkg-1.0/setup.py", setup_py))
+    _, pure, _ = pypi.fetch_sdist_inspect("https://files.example/pkg-1.0.tar.gz")
+    assert pure is expected
+
+
+def test_setup_py_parse_prints_no_syntax_warning(tmp_path, fake_files, recwarn, capsys):
+    setup_py = b"import re\nV = re.search('\\d+', 'v1')\nsetup()\n"
+    fake_files.files["pkg-1.0.tar.gz"] = sdist(tmp_path, member("pkg-1.0/setup.py", setup_py))
+    _, pure, _ = pypi.fetch_sdist_inspect("https://files.example/pkg-1.0.tar.gz")
+    assert pure is True
+    assert not [w for w in recwarn if issubclass(w.category, SyntaxWarning)]
+    assert "SyntaxWarning" not in capsys.readouterr().err
+
+
+def test_explain_zip_and_refused_sdists_say_nothing(capsys, tmp_path, fake_files):
+    # A .zip sdist isn't read: no answer, no note.
+    (tmp_path / "uv.lock").write_text(
+        'version = 1\nrequires-python = ">=3.13"\n\n[[package]]\nname = "nowheels"\nversion = "0.9"\n'
+        f'source = {{ registry = "{PYPI}" }}\n'
+        f'sdist = {{ url = "{FILES}/nowheels-0.9.zip", size = 1 }}\n'
+    )
+    fake_files.files["nowheels-0.9.zip"] = b"PK\x05\x06" + b"\x00" * 18
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), *TARGETS, "--explain", "--build-info", "--no-cache")
+    assert "build needs:" not in out and "no compiled-language files" not in out
+
+    # A refused sdist says nothing either.
+    fake_files.files["nowheels-0.9.tar.gz"] = b"not a tarball"
+    _, out, _ = run(capsys, uv_lock(tmp_path), *TARGETS, "--explain", "--build-info", "--no-cache")
+    assert "build needs:" not in out and "no compiled-language files" not in out
+
+
+def test_explain_build_lab_wins_over_static_pure_note(capsys, tmp_path, fake_files, tracker):
+    fake_files.files["nowheels-0.9.tar.gz"] = sdist(
+        tmp_path, member("nowheels-0.9/pkg/__init__.py", b""), name="nowheels-0.9.tar.gz"
+    )
+    tracker.add(
+        "nowheels",
+        version="0.9",
+        builds=[
+            {
+                "target": "3.13 linux-x86_64",
+                "version": "0.9",
+                "outcome": "built",
+                "seconds": 12,
+                "wheel": "py3-none-any",
+                "extensions": 0,
+                "import": "ok",
+                "gil": None,
+                "reason": None,
+                "excerpt": "",
+                "toolchains": [],
+                "runner": "ubuntu-24.04",
+                "python": "3.13.1",
+                "date": "2026-11-20",
+            }
+        ],
+    )
+    _, out, _ = run(
+        capsys,
+        uv_lock(tmp_path),
+        "-p",
+        "3.13",
+        "-t",
+        "linux-x86_64",
+        "--color",
+        "never",
+        "--explain",
+        "--build-info",
+        "--notes",
+        "--no-cache",
+    )
+    assert "build lab (2026-11-20, ubuntu-24.04, Python 3.13.1): builds in 12 s as pure Python" in out
+    assert "no compiled-language files in the sdist" not in out

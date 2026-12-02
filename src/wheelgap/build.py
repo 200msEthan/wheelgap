@@ -65,6 +65,8 @@ class BuildInfo:
     backend: str | None  # None: pip uses setuptools' legacy backend
     backend_path: bool  # an in-tree backend
     build_script: bool  # [tool.poetry] build: a script poetry-core runs, which may compile
+    has_pyproject: bool = True  # False when no usable [build-system] table was present
+    no_compiled_files: bool | None = None  # True only after a clean sdist pass with no compiled files/scripts
 
 
 def parse(pyproject: dict | None) -> dict | None:
@@ -102,7 +104,14 @@ def _info(answer: dict | None) -> BuildInfo | None:
         requires = tuple(Requirement(text) for text in answer["requires"])
     except InvalidRequirement:
         return None
-    return BuildInfo(requires, backend, answer["backend_path"], answer["build_script"])
+    return BuildInfo(
+        requires,
+        backend,
+        answer["backend_path"],
+        answer["build_script"],
+        answer.get("has_pyproject", True),
+        answer.get("no_compiled_files"),
+    )
 
 
 SHOWN = 50  # requirements shown at most, then "and N more"
@@ -136,6 +145,79 @@ def _pure(info: BuildInfo, requires: list[Requirement]) -> bool:
     if not providers or info.backend_path or (info.backend == POETRY and info.build_script):
         return False
     return any(canonicalize_name(r.name) in providers and not r.url for r in requires)
+
+
+# Build backends, and build requirements, known not to compile anything themselves. Any other requirement (a build
+# plugin such as hatch-mypyc, sip) or backend may, so the "no compiled-language files" note needs all of them here.
+PLAIN_BACKENDS = {
+    None,  # pip's legacy setuptools build
+    "setuptools.build_meta",
+    "setuptools.build_meta:__legacy__",
+    "hatchling.build",
+    "flit_core.buildapi",
+    "flit.buildapi",
+    POETRY,
+    "pdm.backend",
+}
+PLAIN_BUILD_TOOLS = frozenset(
+    {
+        "setuptools",
+        "wheel",
+        "setuptools-scm",
+        "hatchling",
+        "hatch-vcs",
+        "hatch-fancy-pypi-readme",
+        "flit-core",
+        "flit",
+        "poetry-core",
+        "pdm-backend",
+    }
+)
+
+
+def no_compiled_files(info: BuildInfo, targets: list[Target]) -> bool:
+    """Whether a clean sdist pass saw no compiled-language files, extension-building `setup.py` or build hooks, and
+    its build table uses only a known plain backend and build tools for `targets`, with no in-tree backend or build
+    script."""
+    if info.no_compiled_files is not True or info.backend_path or info.build_script:
+        return False
+    if info.backend not in PLAIN_BACKENDS:
+        return False
+    return all(canonicalize_name(r.name) in PLAIN_BUILD_TOOLS and not r.url for r in requires_for(info, targets))
+
+
+def _has_key(table: object, key: str) -> bool:
+    """Whether `key` is a key anywhere in nested `table`."""
+    if not isinstance(table, dict):
+        return False
+    return key in table or any(_has_key(value, key) for value in table.values())
+
+
+def _pyproject_pure(pyproject: object, pure: bool | None) -> bool | None:
+    """The sdist pass's answer, corrected for what pyproject.toml says: setuptools' `ext-modules` compiles, and a
+    Hatch or PDM build hook may."""
+    if pure is not True or not isinstance(pyproject, dict):
+        return pure
+    tool = pyproject.get("tool")
+    if not isinstance(tool, dict):
+        return pure
+    setuptools = tool.get("setuptools")
+    if isinstance(setuptools, dict) and "ext-modules" in setuptools:
+        return False
+    if isinstance(setuptools, dict) and "cmdclass" in setuptools:
+        return None  # a command class may run anything
+    pdm = tool.get("pdm")
+    if _has_key(tool.get("hatch"), "hooks") or (isinstance(pdm, dict) and "build" in pdm):
+        return None
+    # A version read by running the sdist's own code.
+    hatch = tool.get("hatch")
+    hatch_version = hatch.get("version") if isinstance(hatch, dict) else None
+    pdm_version = pdm.get("version") if isinstance(pdm, dict) else None
+    if (isinstance(hatch_version, dict) and hatch_version.get("source") == "code") or (
+        isinstance(pdm_version, dict) and pdm_version.get("source") == "call"
+    ):
+        return None
+    return pure
 
 
 def describe(info: BuildInfo, targets: list[Target]) -> str | None:
@@ -355,8 +437,21 @@ def lookup(
             url, sha256 = _locate(release, sdist, phase)
             if url is None:
                 return None
-        pyproject, verified = pypi.fetch_sdist_pyproject(url, sha256, phase.deadline, phase.timeout())
+        pyproject, sdist_pure, verified = pypi.fetch_sdist_inspect(url, sha256, phase.deadline, phase.timeout())
+        sdist_pure = _pyproject_pure(pyproject, sdist_pure)
         answer = parse(pyproject)
+        if answer is not None:
+            if sdist_pure is not None:
+                answer["no_compiled_files"] = sdist_pure
+        elif sdist_pure is True and (not isinstance(pyproject, dict) or "build-system" not in pyproject):
+            answer = {
+                "requires": [],
+                "backend": None,
+                "backend_path": False,
+                "build_script": False,
+                "has_pyproject": False,
+                "no_compiled_files": True,
+            }
     except pypi.SdistRefused as e:
         answer, verified = None, e.verified
     except pypi.DeadlineExceeded:
