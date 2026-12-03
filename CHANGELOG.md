@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Docs: a copy-paste block for your project's `AGENTS.md` makes any coding agent (Codex, Copilot's coding agent, Cursor, Jules, Amp) check wheels with wheelgap before it changes dependencies, the Python version or a Dockerfile's base image, with the targets from `[tool.wheelgap]` ([AI coding agents](https://wheelgap.github.io/wheelgap/agents/#for-your-projects-agentsmd)) (#918, thanks [@200msEthan](https://github.com/200msEthan))
+- The agent guides and `check-wheels` skill explain how to read the coverage tracker's per-package JSON without a shell: the URL, its keys and statuses, and its limits (#915, thanks [@Daiyuanranfeng](https://github.com/Daiyuanranfeng))
 
 ## 0.17.0 (2026-12-02)
 
