@@ -39,6 +39,20 @@ claude mcp add wheelgap -- uvx --from wheelgap wheelgap-mcp
 
 [MCP server](mcp.md) has its tools and the setup for Claude Code, Cursor, VS Code, Codex and Claude Desktop.
 
+## Prevent source builds
+
+When asked to stop dependencies from running build code at install time, run
+`wheelgap lockdown uv.lock -p 3.13 -t linux-x86_64` with the project's deployment Python and platforms.
+If it exits 1, don't apply the settings: tell the user which packages leave the plan incomplete and why,
+with `--fix`'s way out. On exit 0, put the settings in the file named in the output. If that file is in a
+parent folder, tell the user first: the settings then apply to every project under it.
+
+When adding a dependency to a project that already sets `no-build = true`, check the updated lock with
+`wheelgap uv.lock -p 3.13 -t linux-x86_64 --fail-on missing` for the same targets.
+A git, path (other than a workspace member) or sdist-URL dependency isn't checked: uv refuses to build it
+unless `no-binary-package` names it.
+[Lockdown](cli.md#lockdown) explains exceptions for packages that still need source builds.
+
 ## Contributing with an agent
 
 Contributing to wheelgap with an agent? See
