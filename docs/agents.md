@@ -24,8 +24,8 @@ When you add or upgrade a dependency, change the Python version, or change a Doc
 - For a Docker image, run `uvx wheelgap@latest --dockerfile PATH/TO/Dockerfile --dockerfile-inputs --json`, so it
   checks what the image installs. If the image is built from another folder than the Dockerfile's (as in
   `docker build -f docker/Dockerfile .`), add `--dockerfile-context` with that folder. If it can't read the
-  image, pass `-p` and `-t` too. With
-  `summary.complete: false`, say the answer may miss what a `RUN` line installs.
+  image, pass `-p` and `-t` too. With `summary.complete: false`, say the answer may miss what a `RUN` line
+  installs.
 - Don't trust the exit code alone (0 nothing fails the project's settings, 1 something does, 2 bad input): read
   `summary.with_gaps`, which counts every gap, and each package's `results`. `unknown` means it couldn't be
   checked: never report it as fine. Pass on any `wheelgap: note:` lines from stderr: they say what the answer
